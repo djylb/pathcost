@@ -21,74 +21,113 @@ type pathPrefix struct {
 // must cross via (empty: no constraint; the source or destination in via
 // satisfies it). nil when there is none.
 func (g *graph) shortest(src, dst NodeID, via []NodeID, used map[Edge]struct{}, selected *pathPrefix, allClasses bool) [3]*Path {
-	var winners [3]*Path
 	if src == dst {
-		return winners
+		return [3]*Path{}
 	}
-	var costs [3]uint64
-	var bestShared int
-	var visit func(NodeID, []NodeID, bool, int, *pathPrefix)
-	visit = func(node NodeID, hops []NodeID, hit bool, shared int, prefix *pathPrefix) {
-		hit = hit || slices.Contains(via, node)
-		if node == dst {
-			if slices.Equal(hops, g.excluded) || !hit || prefix != nil {
-				return
-			}
-			p := g.interactivePath(src, hops)
-			if allClasses {
-				p.priceOtherClasses()
-			}
-			var saved *Path
-			for cls, cost := range [...]uint64{pathcost.Interactive: p.CostUs, pathcost.Bulk: p.BulkCostUs, pathcost.Realtime: p.RtCostUs} {
-				if cost == 0 { // class omitted from this search
-					continue
-				}
-				best := winners[cls]
-				if best == nil || shared < bestShared || shared == bestShared && (cost < costs[cls] || cost == costs[cls] && (len(hops) < len(best.Hops) || len(hops) == len(best.Hops) && slices.Compare(hops, best.Hops) < 0)) {
-					if saved == nil {
-						p.Hops = slices.Clone(hops)
-						saved = new(p)
-					}
-					winners[cls] = saved
-					costs[cls] = cost
-				}
-			}
-			bestShared = shared
-			return
-		}
-		if len(hops) >= g.in.Topo.MaxHops {
-			return
-		}
-		neighbors := g.adj[node]
-		if len(hops)+1 == g.in.Topo.MaxHops {
-			if !g.usable(MakeEdge(node, dst)) {
-				return
-			}
-			neighbors = []NodeID{dst}
-		}
-		for _, next := range neighbors {
-			if next == src || slices.Contains(hops, next) || next != dst && !g.transit(next) {
-				continue
-			}
-			n := shared
-			if _, ok := used[MakeEdge(node, next)]; ok {
-				n++
-			}
-			if winners[pathcost.Interactive] != nil && n > bestShared {
-				continue
-			}
-			var child *pathPrefix
-			if prefix != nil {
-				child = prefix.next[next]
-			}
-			visit(next, append(hops, next), hit, n, child)
-		}
-	}
-	visit(src, nil, len(via) == 0, 0, selected)
-	if p := winners[pathcost.Interactive]; !allClasses && p != nil {
+	search := pathSearch{graph: g, src: src, dst: dst, via: via, used: used, allClasses: allClasses}
+	search.visit(src, nil, len(via) == 0, 0, selected)
+	if p := search.winners[pathcost.Interactive]; !allClasses && p != nil {
 		p.priceOtherClasses()
 	}
-	return winners
+	return search.winners
+}
+
+type pathSearch struct {
+	graph      *graph
+	src, dst   NodeID
+	via        []NodeID
+	used       map[Edge]struct{}
+	winners    [3]*Path
+	costs      [3]uint64
+	bestShared int
+	allClasses bool
+}
+
+func (s *pathSearch) visit(node NodeID, hops []NodeID, hit bool, shared int, prefix *pathPrefix) {
+	hit = hit || slices.Contains(s.via, node)
+	if node == s.dst {
+		if hit && prefix == nil && !slices.Equal(hops, s.graph.excluded) {
+			s.save(hops, shared)
+		}
+		return
+	}
+	for _, next := range s.graph.nextHops(node, s.dst, len(hops)) {
+		if !s.graph.canVisit(next, s.src, s.dst, hops) {
+			continue
+		}
+		n := sharedHops(shared, s.used, MakeEdge(node, next))
+		if s.winners[pathcost.Interactive] != nil && n > s.bestShared {
+			continue
+		}
+		s.visit(next, append(hops, next), hit, n, prefix.child(next))
+	}
+}
+
+func (s *pathSearch) save(hops []NodeID, shared int) {
+	p := s.graph.interactivePath(s.src, hops)
+	if s.allClasses {
+		p.priceOtherClasses()
+	}
+	var saved *Path
+	for cls, cost := range [...]uint64{pathcost.Interactive: p.CostUs, pathcost.Bulk: p.BulkCostUs, pathcost.Realtime: p.RtCostUs} {
+		if cost == 0 || !betterCandidate(hops, cost, shared, s.winners[cls], s.costs[cls], s.bestShared) {
+			continue
+		}
+		if saved == nil {
+			p.Hops = slices.Clone(hops)
+			saved = new(p)
+		}
+		s.winners[cls], s.costs[cls] = saved, cost
+	}
+	s.bestShared = shared
+}
+
+func (p *pathPrefix) child(n NodeID) *pathPrefix {
+	if p == nil {
+		return nil
+	}
+	return p.next[n]
+}
+
+func sharedHops(shared int, used map[Edge]struct{}, e Edge) int {
+	if _, ok := used[e]; ok {
+		return shared + 1
+	}
+	return shared
+}
+
+func (g *graph) canVisit(next, src, dst NodeID, hops []NodeID) bool {
+	return next != src && !slices.Contains(hops, next) && (next == dst || g.transit(next))
+}
+
+func (g *graph) nextHops(node, dst NodeID, hops int) []NodeID {
+	limit := g.in.Topo.MaxHops
+	if hops >= limit {
+		return nil
+	}
+	if hops+1 == limit {
+		if g.usable(MakeEdge(node, dst)) {
+			return []NodeID{dst}
+		}
+		return nil
+	}
+	return g.adj[node]
+}
+
+func betterCandidate(hops []NodeID, cost uint64, shared int, best *Path, bestCost uint64, bestShared int) bool {
+	if best == nil {
+		return true
+	}
+	if shared != bestShared {
+		return shared < bestShared
+	}
+	if cost != bestCost {
+		return cost < bestCost
+	}
+	if len(hops) != len(best.Hops) {
+		return len(hops) < len(best.Hops)
+	}
+	return slices.Compare(hops, best.Hops) < 0
 }
 
 func (g *graph) interactivePath(src NodeID, hops []NodeID) Path {
@@ -105,6 +144,29 @@ func (p *Path) priceOtherClasses() {
 // with alternatives that share as few edges as possible with those picked.
 func (g *graph) cands(src, dst NodeID, via []NodeID, pinned *Path, winners [3]*Path) ([]Path, []string) {
 	limit := g.in.Topo.Candidates
+	out, why, fill := reserveWinners(limit, pinned, winners)
+	if !fill {
+		return out, why
+	}
+
+	used := map[Edge]struct{}{}
+	selected := &pathPrefix{}
+	for _, p := range out {
+		selected.record(src, p.Hops, used)
+	}
+	for len(out) < limit {
+		p := g.shortest(src, dst, via, used, selected, false)[pathcost.Interactive]
+		if p == nil {
+			break
+		}
+		shared := selected.record(src, p.Hops, used)
+		out = append(out, *p)
+		why = append(why, fmt.Sprintf("diverse shared=%d", shared))
+	}
+	return out, why
+}
+
+func reserveWinners(limit int, pinned *Path, winners [3]*Path) ([]Path, []string, bool) {
 	var out []Path
 	var why []string
 	if pinned != nil {
@@ -114,7 +176,7 @@ func (g *graph) cands(src, dst NodeID, via []NodeID, pinned *Path, winners [3]*P
 		out = append(out, *pinned)
 		why = append(why, "kept: switch threshold or hold pending")
 		if limit == 1 {
-			return out, why
+			return out, why, false
 		}
 	}
 	for _, x := range []struct {
@@ -130,51 +192,38 @@ func (g *graph) cands(src, dst NodeID, via []NodeID, pinned *Path, winners [3]*P
 		}
 		p := winners[x.cls]
 		if p == nil {
-			return out, why
+			return out, why, false
 		}
 		if slices.ContainsFunc(out, func(o Path) bool { return slices.Equal(o.Hops, p.Hops) }) {
 			continue
 		}
 		out, why = append(out, *p), append(why, x.why)
 		if len(out) == limit {
-			return out, why
+			return out, why, false
 		}
 	}
 
-	used := map[Edge]struct{}{}
-	selected := &pathPrefix{}
-	record := func(hops []NodeID) int {
-		shared := 0
-		from, prefix := src, selected
-		for _, hop := range hops {
-			e := MakeEdge(from, hop)
-			if _, ok := used[e]; ok {
-				shared++
-			}
-			used[e] = struct{}{}
-			if prefix.next == nil {
-				prefix.next = map[NodeID]*pathPrefix{}
-			}
-			if prefix.next[hop] == nil {
-				prefix.next[hop] = &pathPrefix{}
-			}
-			from, prefix = hop, prefix.next[hop]
+	return out, why, true
+}
+
+func (p *pathPrefix) record(src NodeID, hops []NodeID, used map[Edge]struct{}) int {
+	shared := 0
+	from, prefix := src, p
+	for _, hop := range hops {
+		e := MakeEdge(from, hop)
+		if _, ok := used[e]; ok {
+			shared++
 		}
-		return shared
-	}
-	for _, p := range out {
-		record(p.Hops)
-	}
-	for len(out) < limit {
-		p := g.shortest(src, dst, via, used, selected, false)[pathcost.Interactive]
-		if p == nil {
-			break
+		used[e] = struct{}{}
+		if prefix.next == nil {
+			prefix.next = map[NodeID]*pathPrefix{}
 		}
-		shared := record(p.Hops)
-		out = append(out, *p)
-		why = append(why, fmt.Sprintf("diverse shared=%d", shared))
+		if prefix.next[hop] == nil {
+			prefix.next[hop] = &pathPrefix{}
+		}
+		from, prefix = hop, prefix.next[hop]
 	}
-	return out, why
+	return shared
 }
 
 // viaOK is via without the nodes that cannot be middle hops; their
@@ -202,99 +251,123 @@ func Compute(in Inputs, prev *PathTable, full bool) (*PathTable, map[NodeID]stru
 	in.Topo = &topo
 	in.Now = max(in.Now, 0)
 	g := buildGraph(in)
-	// An interior edge can open a path for any demand. Compare effective
-	// directed links so expiration and carrier changes need no caller hint.
-	var changed map[Edge]struct{}
-	if prev == nil {
-		full = true
-	} else if !full {
-		changed = maps.Clone(in.Changed)
-		for _, states := range []map[Edge]EdgeState{prev.used, g.edges} {
-			for e := range states {
-				if prev.used[e] != g.edges[e] {
-					if changed == nil {
-						changed = map[Edge]struct{}{}
-					}
-					changed[e] = struct{}{}
-				}
-			}
-		}
-	}
+	changed := g.changedEdges(prev, full)
 	out := &PathTable{BySrc: map[NodeID][]PathSet{}, used: g.edges, pending: map[string]pendingSwitch{}}
 	for _, d := range in.Topo.Demand {
-		old, _ := prev.SetOf(d)
-		key := d.key()
-		p, waiting := prev.pendingFor(key)
-		recovering := p.recovery != nil
-		due := waiting && !recovering && in.Now-p.since >= in.Topo.holdMS()
-		g.allow = d.Allow
-		rebuild := full || due || g.affected(d, changed) || recovering && len(p.recovery.alternative.hops) > 0
-		if !rebuild && !recovering {
-			if len(old.Paths) > 0 {
-				out.BySrc[d.Src] = append(out.BySrc[d.Src], old)
-			}
-			if waiting {
-				out.wait(key, p, in.Topo.holdMS())
-			}
-			continue
-		}
-		via, allowed := g.viaOK(d.Src, d.Dst, d.Via)
-		if !allowed || !g.allowed(d.Src) || !g.allowed(d.Dst) {
-			continue
-		}
-		var ps PathSet
-		if ps, p, recovering = g.recover(d, via, old, p, rebuild); recovering {
-			if p.recovery != nil {
-				out.pending[key] = p
-				if q := p.recovery.alternative; len(q.hops) > 0 {
-					out.recheck(q, in.Topo.holdMS())
-				}
-			}
-		} else {
-			ps, p = g.pathSet(d, via, old, p)
-			if len(p.hops) > 0 {
-				out.wait(key, p, in.Topo.holdMS())
-			}
-		}
-		if len(ps.Paths) > 0 {
-			out.BySrc[d.Src] = append(out.BySrc[d.Src], ps)
-		}
+		g.computeDemand(d, prev, out, full || prev == nil, changed)
 	}
 	var bad map[Edge]int64
 	if prev != nil {
 		bad = prev.badSince
 	}
 	out.Probe, out.badSince = g.probe(bad, out)
+	return out, out.publish(prev)
+}
+
+func (g *graph) changedEdges(prev *PathTable, full bool) map[Edge]struct{} {
+	// An interior edge can open a path for any demand. Compare effective
+	// directed links so expiration and carrier changes need no caller hint.
+	if prev == nil || full {
+		return nil
+	}
+	changed := maps.Clone(g.in.Changed)
+	for _, states := range []map[Edge]EdgeState{prev.used, g.edges} {
+		for e := range states {
+			if prev.used[e] == g.edges[e] {
+				continue
+			}
+			if changed == nil {
+				changed = map[Edge]struct{}{}
+			}
+			changed[e] = struct{}{}
+		}
+	}
+	return changed
+}
+
+func (g *graph) computeDemand(d Demand, prev, out *PathTable, full bool, changed map[Edge]struct{}) {
+	in := g.in
+	old, _ := prev.SetOf(d)
+	key := d.key()
+	p, waiting := prev.pendingFor(key)
+	recovering := p.recovery != nil
+	g.allow = d.Allow
+	rebuild := full || g.demandChanged(d, p, waiting, changed)
+	if !rebuild && !recovering {
+		out.addPathSet(d.Src, old)
+		if waiting {
+			out.wait(key, p, in.Topo.holdMS())
+		}
+		return
+	}
+	via, allowed := g.viaOK(d.Src, d.Dst, d.Via)
+	if !allowed || !g.allowed(d.Src) || !g.allowed(d.Dst) {
+		return
+	}
+	ps := g.updateDemand(d, via, old, p, out, key, rebuild)
+	out.addPathSet(d.Src, ps)
+}
+
+func (g *graph) demandChanged(d Demand, p pendingSwitch, waiting bool, changed map[Edge]struct{}) bool {
+	recovering := p.recovery != nil
+	due := waiting && !recovering && g.in.Now-p.since >= g.in.Topo.holdMS()
+	return due || g.affected(d, changed) || recovering && len(p.recovery.alternative.hops) > 0
+}
+
+func (t *PathTable) addPathSet(src NodeID, ps PathSet) {
+	if len(ps.Paths) > 0 {
+		t.BySrc[src] = append(t.BySrc[src], ps)
+	}
+}
+
+func (g *graph) updateDemand(d Demand, via []NodeID, old PathSet, p pendingSwitch, out *PathTable, key string, rebuild bool) PathSet {
+	ps, p, recovering := g.recover(d, via, old, p, rebuild)
+	hold := g.in.Topo.holdMS()
+	if !recovering {
+		ps, p = g.pathSet(d, via, old, p)
+		if len(p.hops) > 0 {
+			out.wait(key, p, hold)
+		}
+		return ps
+	}
+	if p.recovery != nil {
+		out.pending[key] = p
+		if q := p.recovery.alternative; len(q.hops) > 0 {
+			out.recheck(q, hold)
+		}
+	}
+	return ps
+}
+
+func (t *PathTable) publish(prev *PathTable) map[NodeID]struct{} {
 	dirty := map[NodeID]struct{}{}
 	if prev == nil {
-		for s := range out.BySrc {
+		for s := range t.BySrc {
 			dirty[s] = struct{}{}
 		}
-		for s := range out.Probe {
+		for s := range t.Probe {
 			dirty[s] = struct{}{}
 		}
-		out.Gen = 1
-		return out, dirty
+		t.Gen = 1
+		return dirty
 	}
-	for _, m := range []map[NodeID][]PathSet{out.BySrc, prev.BySrc} {
-		for s := range m {
-			if !slices.EqualFunc(out.BySrc[s], prev.BySrc[s], PathSet.Equal) {
-				dirty[s] = struct{}{}
-			}
-		}
-	}
-	for _, m := range []map[NodeID][]NodeID{out.Probe, prev.Probe} {
-		for s := range m {
-			if !slices.Equal(out.Probe[s], prev.Probe[s]) {
-				dirty[s] = struct{}{}
-			}
-		}
-	}
-	out.Gen = prev.Gen
+	markChangedSources(dirty, t.BySrc, prev.BySrc, func(a, b []PathSet) bool { return slices.EqualFunc(a, b, PathSet.Equal) })
+	markChangedSources(dirty, t.Probe, prev.Probe, slices.Equal[[]NodeID])
+	t.Gen = prev.Gen
 	if len(dirty) > 0 {
-		out.Gen++
+		t.Gen++
 	}
-	return out, dirty
+	return dirty
+}
+
+func markChangedSources[S any](dirty map[NodeID]struct{}, current, previous map[NodeID]S, equal func(S, S) bool) {
+	for _, m := range []map[NodeID]S{current, previous} {
+		for src := range m {
+			if !equal(current[src], previous[src]) {
+				dirty[src] = struct{}{}
+			}
+		}
+	}
 }
 
 // A simple path containing e needs a hop for e and at least one more
@@ -400,7 +473,7 @@ func (g *graph) pathSet(d Demand, via []NodeID, old PathSet, p pendingSwitch) (P
 		}
 		if g.in.Now-p.since >= g.in.Topo.holdMS() {
 			ps := build(nil)
-			ps.Why[0] = fmt.Sprintf("shortest: %d%% cheaper than the previous first for %d ms", 100-best.CostUs*100/max(oc, 1), g.in.Now-p.since)
+			ps.Why[0] = fmt.Sprintf("shortest: %d%% cheaper than the previous first for %d ms", percentScale-best.CostUs*percentScale/max(oc, 1), g.in.Now-p.since)
 			return ps, pendingSwitch{}
 		}
 		pending = p
@@ -414,6 +487,8 @@ func (g *graph) pathSet(d Demand, via []NodeID, old PathSet, p pendingSwitch) (P
 // measured before the next takes its turn (a probe budget).
 const relayWindow = 10
 
+const percentScale = 100
+
 // probe is the probe lists: every demand pair, the pairs to and from
 // a via node, the must links; a demand pair not usable for one probe
 // interval adds pairs over up to relay_probe transit nodes (lowest load
@@ -426,6 +501,61 @@ func (g *graph) probe(prevBad map[Edge]int64, paths *PathTable) (map[NodeID][]No
 			want[[2]NodeID{a, b}] = true
 		}
 	}
+	relays := sortedRelays(t)
+	bad := map[Edge]int64{}
+	plan := func(s, d NodeID) {
+		g.planPair(s, d, relays, prevBad, bad, add)
+	}
+	for _, d := range t.Demand {
+		g.planDemand(d, plan)
+	}
+	g.allow = nil
+	for e, c := range t.Cover {
+		if c.Mode == LinkMust {
+			plan(e.A, e.B)
+		}
+	}
+	addRecoveryProbes(t.Demand, paths, add)
+	return probeLists(t.Cover, want), bad
+}
+
+func (g *graph) planDemand(d Demand, plan func(NodeID, NodeID)) {
+	g.allow = d.Allow
+	if !g.activeAllowed(d.Src) || !g.activeAllowed(d.Dst) || d.Src == d.Dst {
+		return
+	}
+	vs, ok := g.viaOK(d.Src, d.Dst, d.Via)
+	if !ok {
+		return
+	}
+	plan(d.Src, d.Dst)
+	for _, v := range vs {
+		if v != d.Src && v != d.Dst {
+			plan(d.Src, v)
+			plan(v, d.Dst)
+		}
+	}
+}
+
+func probeLists(cover map[Edge]Cover, want map[[2]NodeID]bool) map[NodeID][]NodeID {
+	out := map[NodeID][]NodeID{}
+	for p := range want {
+		a, b := p[0], p[1]
+		if want[[2]NodeID{b, a}] && b < a {
+			continue // both ways: the lower id measures
+		}
+		if cover[MakeEdge(a, b)].Mode == LinkForbid {
+			continue
+		}
+		out[a] = append(out[a], b)
+	}
+	for a := range out {
+		slices.Sort(out[a])
+	}
+	return out
+}
+
+func sortedRelays(t *Topo) []Node {
 	var relays []Node
 	for _, n := range t.Nodes {
 		if n.Active && n.Transit {
@@ -438,76 +568,60 @@ func (g *graph) probe(prevBad map[Edge]int64, paths *PathTable) (map[NodeID][]No
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	bad := map[Edge]int64{}
-	usableRelays := func(s, d NodeID) []Node {
-		var out []Node
-		for _, r := range relays {
-			if g.allowed(r.ID) && r.ID != s && r.ID != d && t.Cover[MakeEdge(s, r.ID)].Mode != LinkForbid && t.Cover[MakeEdge(r.ID, d)].Mode != LinkForbid {
-				out = append(out, r)
-			}
+	return relays
+}
+
+func (g *graph) usableRelays(relays []Node, s, d NodeID) []Node {
+	t := g.in.Topo
+	var out []Node
+	for _, r := range relays {
+		if g.allowed(r.ID) && r.ID != s && r.ID != d && t.Cover[MakeEdge(s, r.ID)].Mode != LinkForbid && t.Cover[MakeEdge(r.ID, d)].Mode != LinkForbid {
+			out = append(out, r)
 		}
-		return out
 	}
-	plan := func(s, d NodeID) {
-		if s == d || !g.allowed(s) || !g.allowed(d) || !t.Nodes[s].Active || !t.Nodes[d].Active {
-			return
-		}
-		add(s, d)
-		e := MakeEdge(s, d)
-		if g.usable(e) {
-			// A usable pair still has its relay alternatives measured
-			// one relay per pair per relayWindow, taking turns
-			// by load order, so a better relay can be found without
-			// probing every pair over every node.
-			if rs := usableRelays(s, d); len(rs) > 0 {
-				r := rs[int((g.in.Now/t.ProbeIntervalMS/relayWindow)%int64(len(rs)))]
-				add(s, r.ID)
-				add(r.ID, d)
-			}
-			return
-		}
-		since, ok := prevBad[e]
-		if !ok {
-			since = g.in.Now
-		}
-		bad[e] = since
-		if g.in.Now-since < t.ProbeIntervalMS {
-			return
-		}
-		for i, r := range usableRelays(s, d) {
-			if i >= t.RelayProbe {
-				break
-			}
+	return out
+}
+
+func (g *graph) planPair(s, d NodeID, relays []Node, prevBad, bad map[Edge]int64, add func(NodeID, NodeID)) {
+	t := g.in.Topo
+	if s == d || !g.activeAllowed(s) || !g.activeAllowed(d) {
+		return
+	}
+	add(s, d)
+	e := MakeEdge(s, d)
+	if g.usable(e) {
+		// A usable pair still has its relay alternatives measured
+		// one relay per pair per relayWindow, taking turns
+		// by load order, so a better relay can be found without
+		// probing every pair over every node.
+		if rs := g.usableRelays(relays, s, d); len(rs) > 0 {
+			r := rs[int((g.in.Now/t.ProbeIntervalMS/relayWindow)%int64(len(rs)))]
 			add(s, r.ID)
 			add(r.ID, d)
 		}
+		return
 	}
-	for _, d := range t.Demand {
-		g.allow = d.Allow
-		if !g.allowed(d.Src) || !g.allowed(d.Dst) || !t.Nodes[d.Src].Active || !t.Nodes[d.Dst].Active || d.Src == d.Dst {
-			continue
-		}
-		vs, ok := g.viaOK(d.Src, d.Dst, d.Via)
-		if !ok {
-			continue
-		}
-		plan(d.Src, d.Dst)
-		for _, v := range vs {
-			if v != d.Src && v != d.Dst {
-				plan(d.Src, v)
-				plan(v, d.Dst)
-			}
-		}
+	since, ok := prevBad[e]
+	if !ok {
+		since = g.in.Now
 	}
-	g.allow = nil
-	for e, c := range t.Cover {
-		if c.Mode == LinkMust {
-			plan(e.A, e.B)
-		}
+	bad[e] = since
+	if g.in.Now-since < t.ProbeIntervalMS {
+		return
 	}
+	for i, r := range g.usableRelays(relays, s, d) {
+		if i >= t.RelayProbe {
+			break
+		}
+		add(s, r.ID)
+		add(r.ID, d)
+	}
+}
+
+func addRecoveryProbes(demands []Demand, paths *PathTable, add func(NodeID, NodeID)) {
 	// Every hop of both paths needs comparable RTT while recovering.
 	// Keep these pairs in the list even when ordinary relay probes rotate.
-	for _, d := range t.Demand {
+	for _, d := range demands {
 		p := paths.pending[d.key()]
 		if p.recovery == nil {
 			continue
@@ -524,27 +638,16 @@ func (g *graph) probe(prevBad map[Edge]int64, paths *PathTable) (map[NodeID][]No
 			addPath(ps.Paths[0].Hops)
 		}
 	}
-	out := map[NodeID][]NodeID{}
-	for p := range want {
-		a, b := p[0], p[1]
-		if want[[2]NodeID{b, a}] && b < a {
-			continue // both ways: the lower id measures
-		}
-		if t.Cover[MakeEdge(a, b)].Mode == LinkForbid {
-			continue
-		}
-		out[a] = append(out[a], b)
-	}
-	for a := range out {
-		slices.Sort(out[a])
-	}
-	return out, bad
 }
 
 // holdMS is the hysteresis hold in ms.
 func (t *Topo) holdMS() int64 {
-	if t.Switch.Hold > uint64(math.MaxInt64/t.ProbeIntervalMS) {
+	if t.Switch.Hold > math.MaxInt64 {
 		return math.MaxInt64
 	}
-	return int64(t.Switch.Hold) * t.ProbeIntervalMS
+	hold := int64(t.Switch.Hold)
+	if hold > math.MaxInt64/t.ProbeIntervalMS {
+		return math.MaxInt64
+	}
+	return hold * t.ProbeIntervalMS
 }

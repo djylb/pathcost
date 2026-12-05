@@ -8,6 +8,7 @@
 package probe
 
 import (
+	"math"
 	"math/bits"
 	"slices"
 	"time"
@@ -54,12 +55,12 @@ func (s Sample) BaseRTT() time.Duration {
 // smoothed with α = 1/8 and the loss the share lost of the last
 // LossWindow probes. Not safe for concurrent use.
 type Estimator struct {
+	miss     int
 	srtt     uint32 // µs
 	queue    uint32 // µs, of the live session
 	sessLoss uint32 // ppm, of the live session
+	nloss    uint32
 	loss     uint16 // ring of the last probes, 1 = lost
-	nloss    int
-	miss     int
 	known    bool
 	up       bool
 	live     bool
@@ -72,10 +73,14 @@ func (e *Estimator) Probe(rtt time.Duration) {
 	}
 	e.shift()
 	s := micros(rtt)
-	if !e.known || e.srtt == 0 {
+	switch {
+	case !e.known || e.srtt == 0:
 		e.srtt = s
-	} else {
-		e.srtt = uint32(int64(e.srtt) + (int64(s)-int64(e.srtt))>>alphaShift)
+	case s >= e.srtt:
+		e.srtt += (s - e.srtt) >> alphaShift
+	default:
+		// Round the negative adjustment down, as with an arithmetic shift.
+		e.srtt -= ((e.srtt - s - 1) >> alphaShift) + 1
 	}
 	e.known, e.up, e.miss = true, true, 0
 }
@@ -146,7 +151,7 @@ func (e *Estimator) LossPPM() uint32 {
 		return 0
 	}
 	mask := uint16(1<<e.nloss - 1)
-	return uint32(bits.OnesCount16(e.loss&mask)) * 1_000_000 / uint32(e.nloss)
+	return uint32(bits.OnesCount16(e.loss&mask)&math.MaxUint16) * 1_000_000 / e.nloss
 }
 
 // ProbeTimeout is the timeout of the next probe: at most limit, and 4 ×

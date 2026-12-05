@@ -201,6 +201,8 @@ const (
 	DefaultCandidates      = 3
 	DefaultRelayProbe      = 4
 	DefaultProbeIntervalMS = 60_000
+	keepalivePeriods       = 5
+	freshReportPeriods     = 3 * keepalivePeriods
 )
 
 // Norm returns a shallow copy with default settings filled in and Switch
@@ -222,12 +224,12 @@ func (t *Topo) Norm() Topo {
 }
 
 func (in Inputs) fresh(m LinkMeas) bool {
-	return m.At > 0 && m.At <= in.Now && in.Now-m.At <= boundedPeriods(in.Topo.ProbeIntervalMS, 15)
+	return m.At > 0 && m.At <= in.Now && in.Now-m.At <= boundedPeriods(in.Topo.ProbeIntervalMS, freshReportPeriods)
 }
 
 // KeepaliveMS is the longest a report stays without a refresh (5 ×
 // the probe interval); a report older than 3 × it is not fresh.
-func (t *Topo) KeepaliveMS() int64 { return boundedPeriods(t.ProbeIntervalMS, 5) }
+func (t *Topo) KeepaliveMS() int64 { return boundedPeriods(t.ProbeIntervalMS, keepalivePeriods) }
 
 func boundedPeriods(period, n int64) int64 {
 	if period <= 0 {
@@ -244,35 +246,23 @@ func (t *Topo) Equal(o *Topo) bool {
 	if t == nil || o == nil {
 		return t == o
 	}
-	if t.MaxHops != o.MaxHops || t.Candidates != o.Candidates || t.RelayProbe != o.RelayProbe || t.ProbeIntervalMS != o.ProbeIntervalMS ||
-		t.Switch != o.Switch ||
-		len(t.Nodes) != len(o.Nodes) || len(t.Cover) != len(o.Cover) || len(t.Demand) != len(o.Demand) ||
-		len(t.Exhausted) != len(o.Exhausted) {
-		return false
-	}
-	for e := range t.Exhausted {
-		if _, ok := o.Exhausted[e]; !ok {
-			return false
-		}
-	}
-	for id, n := range t.Nodes {
-		m, ok := o.Nodes[id]
-		if !ok || n.ID != m.ID || n.Load != m.Load || n.Active != m.Active || n.Transit != m.Transit || n.BiasUs != m.BiasUs || !maps.Equal(n.Fees, m.Fees) {
-			return false
-		}
-	}
-	for e, c := range t.Cover {
-		if other, ok := o.Cover[e]; !ok || other != c {
-			return false
-		}
-	}
-	for i, d := range t.Demand {
-		x := o.Demand[i]
-		if d.Src != x.Src || cmpSet(d.set(), x.set()) != 0 {
-			return false
-		}
-	}
-	return true
+	return t.sameSettings(o) &&
+		maps.Equal(t.Exhausted, o.Exhausted) &&
+		maps.EqualFunc(t.Nodes, o.Nodes, sameNode) &&
+		maps.Equal(t.Cover, o.Cover) &&
+		slices.EqualFunc(t.Demand, o.Demand, func(d, other Demand) bool {
+			return d.Src == other.Src && cmpSet(d.set(), other.set()) == 0
+		})
+}
+
+func (t *Topo) sameSettings(o *Topo) bool {
+	return t.MaxHops == o.MaxHops && t.Candidates == o.Candidates && t.RelayProbe == o.RelayProbe &&
+		t.ProbeIntervalMS == o.ProbeIntervalMS && t.Switch == o.Switch
+}
+
+func sameNode(n, m Node) bool {
+	return n.ID == m.ID && n.Load == m.Load && n.Active == m.Active && n.Transit == m.Transit &&
+		n.BiasUs == m.BiasUs && maps.Equal(n.Fees, m.Fees)
 }
 
 // SortDemand sorts and dedups ds.
@@ -408,7 +398,7 @@ func cmpSet(a, b PathSet) int {
 // EdgeCost is the interactive cost and usability of e:
 // the cheaper of its two directions (Link). known is false when no side
 // is fresh (the edge is not in the graph).
-func EdgeCost(in Inputs, e Edge) (cost uint64, usable, known bool) {
+func EdgeCost(in Inputs, e Edge) (uint64, bool, bool) {
 	state, known := in.edgeState(e)
 	return state.Cost, state.Usable, known
 }
@@ -418,7 +408,7 @@ func (in Inputs) edgeState(e Edge) (EdgeState, bool) {
 	if !up {
 		return EdgeState{}, known
 	}
-	ba, _, _, _ := in.link(e.B, e.A)
+	ba, _, _ := in.Link(e.B, e.A)
 	cost := min(pathcost.Edge(ab, pathcost.Interactive), pathcost.Edge(ba, pathcost.Interactive))
 	return EdgeState{Directions: [2]pathcost.Link{ab, ba}, Cost: cost, Usable: !lossDown, Available: true}, true
 }
@@ -432,30 +422,37 @@ func (in Inputs) edgeState(e Edge) (EdgeState, bool) {
 // being the dialled one on the accepting end and the default on the
 // dialling end; an exhausted pair quota exhausts it; the bias is the
 // pair's plus to's. known is false when no side is fresh.
-func (in Inputs) Link(from, to NodeID) (l pathcost.Link, usable, known bool) {
+func (in Inputs) Link(from, to NodeID) (pathcost.Link, bool, bool) {
 	l, up, lossDown, known := in.link(from, to)
 	return l, up && !lossDown, known
 }
 
-func (in Inputs) link(from, to NodeID) (l pathcost.Link, up, lossDown, known bool) {
+func (in Inputs) link(from, to NodeID) (pathcost.Link, bool, bool, bool) {
 	t := in.Topo
 	e := MakeEdge(from, to)
-	if from == to || t.Cover[e].Mode == LinkForbid {
+	a, b := t.Nodes[from], t.Nodes[to]
+	if from == to || t.Cover[e].Mode == LinkForbid || !a.Active || !b.Active {
+		return pathcost.Link{}, false, false, true
+	}
+	l, side, fromUp, toUp := in.measurements(in.Links[e], e.Side(from))
+	if side == nil {
+		return l, false, false, false
+	}
+	if !side.Up {
+		l.RateBps = 0
 		return l, false, false, true
 	}
-	a, ok := t.Nodes[from]
-	if !ok || !a.Active {
-		return l, false, false, true
+	l.Fee = a.fee(fromUp, true).Add(b.fee(toUp, false))
+	if _, ok := t.Exhausted[e]; ok {
+		l.Fee.Exhausted = true // the pair's quota is spent
 	}
-	b, ok := t.Nodes[to]
-	if !ok || !b.Active {
-		return l, false, false, true
-	}
-	sides := in.Links[e]
-	fromSide := e.Side(from)
+	l.BiasUs = pathcost.AddBias(t.Cover[e].BiasUs, b.BiasUs)
+	return l, true, side.LossPPM >= pathcost.LossDown, true
+}
 
+func (in Inputs) measurements(sides [2]LinkMeas, fromSide int) (pathcost.Link, *LinkMeas, string, string) {
+	var l pathcost.Link
 	var side *LinkMeas
-	var rates []uint64
 	fromUp, toUp := "", "" // the ends' uplinks (default)
 	for i := range sides {
 		m := &sides[i]
@@ -469,36 +466,19 @@ func (in Inputs) link(from, to NodeID) (l pathcost.Link, up, lossDown, known boo
 		l.LossPPM = max(l.LossPPM, m.LossPPM)
 		l.QueueUs = max(l.QueueUs, m.QueueUs)
 		l.NoDatagram = l.NoDatagram || m.NoDatagram
-		if m.Uplink != "" { // the reporter dialled: the other end's uplink
-			if i == fromSide {
-				toUp = m.Uplink
-			} else {
-				fromUp = m.Uplink
-			}
-		}
-		r := m.RateInBps // the to end's inbound
+		// The reporter dialled, so its named uplink is on the other end.
+		r := m.RateInBps
 		if i == fromSide {
 			r = m.RateOutBps
+			toUp = m.Uplink
+		} else {
+			fromUp = m.Uplink
 		}
-		if r > 0 {
-			rates = append(rates, r)
+		if r > 0 && (l.RateBps == 0 || r < l.RateBps) {
+			l.RateBps = r
 		}
 	}
-	if side == nil {
-		return l, false, false, false
-	}
-	if !side.Up {
-		return l, false, false, true
-	}
-	if len(rates) > 0 {
-		l.RateBps = slices.Min(rates)
-	}
-	l.Fee = a.fee(fromUp, true).Add(b.fee(toUp, false))
-	if _, ok := t.Exhausted[e]; ok {
-		l.Fee.Exhausted = true // the pair's quota is spent
-	}
-	l.BiasUs = pathcost.AddBias(t.Cover[e].BiasUs, b.BiasUs)
-	return l, true, side.LossPPM >= pathcost.LossDown, true
+	return l, side, fromUp, toUp
 }
 
 // graph is the usable edges of one computation by endpoint, and the
@@ -556,13 +536,13 @@ func (g *graph) pathLinks(src NodeID, p []NodeID) []pathcost.Link {
 
 // pathAllowed checks the constraints shared by selection and recovery.
 func (g *graph) pathAllowed(src NodeID, p []NodeID, via []NodeID) bool {
-	if len(p) == 0 || len(p) > g.in.Topo.MaxHops || !g.allowed(src) || !g.in.Topo.Nodes[src].Active {
+	if len(p) == 0 || len(p) > g.in.Topo.MaxHops || !g.activeAllowed(src) {
 		return false
 	}
 	prev := src
 	hit := len(via) == 0 || slices.Contains(via, src)
 	for i, n := range p {
-		if !g.allowed(n) || !g.in.Topo.Nodes[n].Active || i < len(p)-1 && !g.transit(n) {
+		if !g.pathNodeAllowed(n, i == len(p)-1) {
 			return false
 		}
 		if g.in.Topo.Cover[MakeEdge(prev, n)].Mode == LinkForbid {
@@ -572,6 +552,10 @@ func (g *graph) pathAllowed(src NodeID, p []NodeID, via []NodeID) bool {
 		prev = n
 	}
 	return hit
+}
+
+func (g *graph) pathNodeAllowed(n NodeID, last bool) bool {
+	return g.activeAllowed(n) && (last || g.transit(n))
 }
 
 // pathUp can use explicit availability when comparing recovered paths.
@@ -593,6 +577,10 @@ func (g *graph) transit(n NodeID) bool {
 }
 
 // allowed reports n within the current demand's Allow.
+func (g *graph) activeAllowed(n NodeID) bool {
+	return g.allowed(n) && g.in.Topo.Nodes[n].Active
+}
+
 func (g *graph) allowed(n NodeID) bool {
 	if g.allow == nil {
 		return true

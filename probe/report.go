@@ -20,24 +20,24 @@ type Reading struct {
 	RateOutBps, RateInBps uint64
 }
 
-// Reportable reports whether new is worth reporting after old under the report thresholds.
-func Reportable(old, new Reading) bool {
-	return old.Up != new.Up || delayMoved(old.RTTus, new.RTTus) || delayMoved(old.QueueUs, new.QueueUs) ||
-		(old.LossPPM >= pathcost.LossDown) != (new.LossPPM >= pathcost.LossDown) ||
-		RateMoved(old.RateOutBps, new.RateOutBps) || RateMoved(old.RateInBps, new.RateInBps)
+// Reportable reports whether current is worth reporting after old under the report thresholds.
+func Reportable(old, current Reading) bool {
+	return old.Up != current.Up || delayMoved(old.RTTus, current.RTTus) || delayMoved(old.QueueUs, current.QueueUs) ||
+		(old.LossPPM >= pathcost.LossDown) != (current.LossPPM >= pathcost.LossDown) ||
+		RateMoved(old.RateOutBps, current.RateOutBps) || RateMoved(old.RateInBps, current.RateInBps)
 }
 
-func delayMoved(old, new uint32) bool {
-	d := int64(new) - int64(old)
+func delayMoved(old, current uint32) bool {
+	d := int64(current) - int64(old)
 	if d < 0 {
 		d = -d
 	}
-	return d >= ReportFloorUs && pathcost.Moved(uint64(old), uint64(new), ReportRTTPct)
+	return d >= ReportFloorUs && pathcost.Moved(uint64(old), uint64(current), ReportRTTPct)
 }
 
 // RateMoved reports whether the rate changed from known to unknown or
 // vice versa, or moved by at least ReportRatePct relative to old.
 // A zero rate is unknown.
-func RateMoved(old, new uint64) bool {
-	return pathcost.Moved(old, new, ReportRatePct)
+func RateMoved(old, current uint64) bool {
+	return pathcost.Moved(old, current, ReportRatePct)
 }

@@ -1,8 +1,40 @@
 version: "2"
 
 linters:
+  default: all
+  disable:
+    # Formatting and naming style that gofmt and the code's idiom already
+    # settle: blank-line placement, short names in short scopes, the
+    # if err := f(); err != nil form, embedded-field spacing, line length.
+    - wsl
+    - wsl_v5
+    - nlreturn
+    - varnamelen
+    - noinlineerr
+    - embeddedstructfieldcheck
+    - lll
+    # Zero values are ready to use; literals name only the fields they set.
+    - exhaustruct
+    - exhaustruct_v5
+    # Functions are ordered by topic, next to the code they serve.
+    - funcorder
+    # Deprecated, replaced by gomodguard_v2.
+    - gomodguard
+    # Import rules belong to each module's go.mod, not to a lint allowlist.
+    - depguard
   settings:
+    exhaustive:
+      default-signifies-exhaustive: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    tagliatelle:
+      case:
+        rules:
+          # pathsim's scenario input and event output use snake_case keys.
+          json: snake
     govet:
+      enable-all: true
       enable:
         - fieldalignment
   exclusions:
@@ -11,3 +43,11 @@ linters:
       # their order of meaning.
       - linters: [govet]
         text: '^fieldalignment: (.+ has [0-9]+ leading bytes of pointer data|struct with [0-9]+ pointer bytes)'
+      # pathsim is a CLI: it reads the scenario or replay file the user names.
+      - path: 'cmd/pathsim/main\.go$'
+        linters: [gosec]
+        text: 'G304'
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

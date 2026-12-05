@@ -1,13 +1,16 @@
-package route
+package route_test
 
 import (
 	"slices"
 	"testing"
 
 	"github.com/djylb/pathcost"
+	"github.com/djylb/pathcost/route"
 )
 
 func TestRecoveryRTT(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		rtt  uint32
@@ -17,10 +20,12 @@ func TestRecoveryRTT(t *testing.T) {
 		{"below required gain", 288_000, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			f := newRecoveryFixture(t)
-			f.run(true, []NodeID{3})
-			f.fail(f.now+1, 1, 3)
-			f.run(false, []NodeID{2, 3})
+			f.run(true, []route.NodeID{3})
+			f.fail(f.now+1, 1)
+			f.run(false, []route.NodeID{2, 3})
 
 			// The original path is up, with a restated pre-failure RTT
 			// and enough remembered loss to exclude it from cost search.
@@ -28,19 +33,19 @@ func TestRecoveryRTT(t *testing.T) {
 			f.put(1, 3, true, f.now-f.topo.ProbeIntervalMS, tc.rtt, pathcost.LossDown)
 			f.put(1, 2, true, f.now, 160_000, 0)
 			f.put(2, 3, true, f.now, 160_000, 0)
-			f.run(false, []NodeID{2, 3})
+			f.run(false, []route.NodeID{2, 3})
 			for i := range 3 {
 				f.round(tc.rtt)
 				if !tc.back {
 					// A large cost advantage cannot bypass RTT hysteresis.
-					edge := MakeEdge(1, 3)
+					edge := route.MakeEdge(1, 3)
 					sides := f.links[edge]
 					sides[0].RTTus, sides[0].LossPPM = 1_000, 0
 					f.links[edge] = sides
 				}
-				want := []NodeID{2, 3}
+				want := []route.NodeID{2, 3}
 				if i == 2 && tc.back {
-					want = []NodeID{3}
+					want = []route.NodeID{3}
 				}
 				ps := f.run(false, want)
 				if !ps.PreferFirst {
@@ -58,15 +63,19 @@ func TestRecoveryRTT(t *testing.T) {
 }
 
 func TestRecoveryRestartsAfterInvalidRound(t *testing.T) {
+	t.Parallel()
+
 	for _, interruption := range []string{"insufficient gain", "miss", "stale", "outage"} {
 		t.Run(interruption, func(t *testing.T) {
+			t.Parallel()
+
 			f := newRecoveryFixture(t)
-			f.run(true, []NodeID{3})
-			f.fail(f.now+1, 1, 3)
-			f.run(false, []NodeID{2, 3})
+			f.run(true, []route.NodeID{3})
+			f.fail(f.now+1, 1)
+			f.run(false, []route.NodeID{2, 3})
 			for range 2 {
 				f.round(256_000)
-				f.run(false, []NodeID{2, 3})
+				f.run(false, []route.NodeID{2, 3})
 			}
 			switch interruption {
 			case "insufficient gain":
@@ -77,80 +86,84 @@ func TestRecoveryRestartsAfterInvalidRound(t *testing.T) {
 				f.now += 3 * f.topo.ProbeIntervalMS
 				f.refresh()
 			case "outage":
-				f.fail(f.now+1, 1, 3)
+				f.fail(f.now+1, 1)
 			}
-			f.run(false, []NodeID{2, 3})
+			f.run(false, []route.NodeID{2, 3})
 			for range 2 {
 				f.round(256_000)
-				f.run(false, []NodeID{2, 3})
+				f.run(false, []route.NodeID{2, 3})
 			}
 			f.round(256_000)
-			f.run(false, []NodeID{3})
+			f.run(false, []route.NodeID{3})
 		})
 	}
 }
 
 func TestRecoveryRequiresAllHopsAndRespectsAvailability(t *testing.T) {
+	t.Parallel()
+
 	f := newRecoveryFixture(t)
-	f.run(true, []NodeID{3})
-	f.fail(f.now+1, 1, 3)
-	f.run(false, []NodeID{2, 3})
+	f.run(true, []route.NodeID{3})
+	f.fail(f.now+1, 1)
+	f.run(false, []route.NodeID{2, 3})
 	f.round(256_000)
-	f.run(false, []NodeID{2, 3})
+	f.run(false, []route.NodeID{2, 3})
 
 	// A fresh original path and one fresh relay hop cannot make a round.
 	for range 3 {
 		f.now += f.topo.ProbeIntervalMS / 2
 		f.put(1, 3, true, f.now, 256_000, pathcost.LossDown)
 		f.put(1, 2, true, f.now, 160_000, 0)
-		f.run(false, []NodeID{2, 3})
+		f.run(false, []route.NodeID{2, 3})
 	}
 
 	// The fallback is lost. The available original path wins immediately.
-	f.fail(f.now+1, 2, 3)
-	f.run(false, []NodeID{3})
+	f.fail(f.now+1, 2)
+	f.run(false, []route.NodeID{3})
 }
 
 func TestRecoveryDropsForbiddenPath(t *testing.T) {
+	t.Parallel()
+
 	f := newRecoveryFixture(t)
-	f.run(true, []NodeID{3})
-	f.fail(f.now+1, 1, 3)
-	f.run(false, []NodeID{2, 3})
-	f.topo.Cover[MakeEdge(1, 3)] = Cover{Mode: LinkForbid}
+	f.run(true, []route.NodeID{3})
+	f.fail(f.now+1, 1)
+	f.run(false, []route.NodeID{2, 3})
+	f.topo.Cover[route.MakeEdge(1, 3)] = route.Cover{Mode: route.LinkForbid}
 	f.round(256_000)
-	ps := f.run(true, []NodeID{2, 3})
-	if len(f.table.pending) != 0 || len(ps.Paths) != 1 {
-		t.Fatalf("forbidden path retained: %v, pending=%v", hops(ps), f.table.pending)
+	ps := f.run(true, []route.NodeID{2, 3})
+	if f.table.PendingCountForTest() != 0 || len(ps.Paths) != 1 {
+		t.Fatalf("forbidden path retained: %v, pending=%v", hops(ps), f.table.PendingCountForTest())
 	}
 }
 
 type recoveryFixture struct {
 	t     *testing.T
-	topo  *Topo
-	links LinkTable
-	table *PathTable
+	topo  *route.Topo
+	links route.LinkTable
+	table *route.PathTable
 	now   int64
 }
 
 func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	t.Helper()
-	f := &recoveryFixture{t: t, topo: topo(3, Demand{Src: 1, Dst: 3}), links: LinkTable{}, now: now}
+	f := &recoveryFixture{t: t, topo: topo(3, route.Demand{Src: 1, Dst: 3}), links: route.LinkTable{}, now: now}
 	f.put(1, 3, true, now, 256_000, 0)
 	f.put(1, 2, true, now, 160_000, 0)
 	f.put(2, 3, true, now, 160_000, 0)
 	return f
 }
 
-func (f *recoveryFixture) put(a, b NodeID, up bool, stamp int64, rtt, loss uint32) {
-	e := MakeEdge(a, b)
+func (f *recoveryFixture) put(a, b route.NodeID, up bool, stamp int64, rtt, loss uint32) {
+	e := route.MakeEdge(a, b)
 	m := f.links[e]
-	m[e.Side(a)] = LinkMeas{Up: up, At: f.now, RTTus: rtt, ProbeAt: stamp, ProbeRTTus: rtt, LossPPM: loss}
+	m[e.Side(a)] = route.LinkMeas{Up: up, At: f.now, RTTus: rtt, ProbeAt: stamp, ProbeRTTus: rtt, LossPPM: loss}
 	f.links[e] = m
 }
 
-func (f *recoveryFixture) fail(at int64, a, b NodeID) {
+func (f *recoveryFixture) fail(at int64, a route.NodeID) {
 	f.now = at
-	f.put(a, b, false, f.now, 0, 0)
+	f.put(a, 3, false, f.now, 0, 0)
 }
 
 func (f *recoveryFixture) round(rtt uint32) {
@@ -168,9 +181,9 @@ func (f *recoveryFixture) refresh() {
 	}
 }
 
-func (f *recoveryFixture) run(full bool, want []NodeID) PathSet {
+func (f *recoveryFixture) run(full bool, want []route.NodeID) route.PathSet {
 	f.t.Helper()
-	f.table, _ = Compute(Inputs{Topo: f.topo, Links: f.links, Now: f.now}, f.table, full)
+	f.table, _ = route.Compute(route.Inputs{Topo: f.topo, Links: f.links, Now: f.now}, f.table, full)
 	ps, ok := f.table.Set(1, 3, nil)
 	if !ok || !slices.Equal(ps.Paths[0].Hops, want) {
 		f.t.Fatalf("at %d: candidates %v, want first %v", f.now, hops(ps), want)
@@ -179,19 +192,21 @@ func (f *recoveryFixture) run(full bool, want []NodeID) PathSet {
 }
 
 func TestRecoveryWaitsForReport(t *testing.T) {
+	t.Parallel()
+
 	f := newRecoveryFixture(t)
 	f.topo.Switch.Hold = 1
-	f.run(true, []NodeID{3})
-	f.fail(f.now+1, 1, 3)
-	f.run(false, []NodeID{2, 3})
+	f.run(true, []route.NodeID{3})
+	f.fail(f.now+1, 1)
+	f.run(false, []route.NodeID{2, 3})
 	f.round(1000)
 	f.put(1, 3, true, now, 1000, 0)
 	f.put(3, 1, true, f.now, 1000, 0)
-	e := MakeEdge(1, 3)
+	e := route.MakeEdge(1, 3)
 	sides := f.links[e]
 	sides[1].At++
 	f.links[e] = sides
-	f.run(false, []NodeID{2, 3})
+	f.run(false, []route.NodeID{2, 3})
 	f.now++
-	f.run(false, []NodeID{3})
+	f.run(false, []route.NodeID{3})
 }

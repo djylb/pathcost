@@ -86,7 +86,17 @@ const maxScarcity = 64_000
 
 // MinElapsedPPM is the minimum elapsed fraction [Progress] divides by.
 // It limits the cost increase at the start of a period.
-const MinElapsedPPM = 1_000_000 / 30
+const MinElapsedPPM = partsPerMillion / 30
+
+const (
+	partsPerMillion      = 1_000_000
+	microsPerSecond      = 1_000_000
+	microsPerMillisecond = 1000
+	scarcityScale        = 1000
+	bandsPerOctave       = 3
+	bandBaseUs           = 100
+	biasSignBit          = 1 << 63
+)
 
 // Fee is the configured cost of an edge's bytes per MiB (µs): λ × the
 // unit price of its uplinks (both ends) plus the scarcity of their
@@ -104,7 +114,7 @@ func FeeOf(lambda, pricePerGiB uint64, scarcity uint32, exhausted bool) Fee {
 	if lambda == 0 {
 		lambda = LambdaBalanced
 	}
-	us := float64(lambda)*float64(pricePerGiB) + float64(scarcity)/1000*scarcityUsPerMiB
+	us := float64(lambda)*float64(pricePerGiB) + float64(scarcity)/scarcityScale*scarcityUsPerMiB
 	return Fee{UsPerMiB: uint64(min(us, float64(Exhausted-1))), Exhausted: exhausted}
 }
 
@@ -135,20 +145,20 @@ func BandFee(b uint8) Fee {
 // overshoot of the projected use and without bound as the quota runs
 // out ((p−1)/(1−used/quota), capped); a spent quota is exhausted. No
 // quota (0) is free.
-func Progress(used, quota uint64, elapsedPPM uint32) (scarcity uint32, exhausted bool) {
+func Progress(used, quota uint64, elapsedPPM uint32) (uint32, bool) {
 	if quota == 0 {
 		return 0, false
 	}
 	if used >= quota {
 		return 0, true
 	}
-	e := float64(min(max(elapsedPPM, MinElapsedPPM), 1_000_000)) / 1e6
+	e := float64(min(max(elapsedPPM, MinElapsedPPM), partsPerMillion)) / partsPerMillion
 	u := float64(used) / float64(quota)
 	p := u / e
 	if p <= 1 {
 		return 0, false
 	}
-	return uint32(min((p-1)/(1-u)*1000, maxScarcity)), false
+	return uint32(min((p-1)/(1-u)*scarcityScale, maxScarcity)), false
 }
 
 // Link is one edge in one direction, as measured and configured.
@@ -186,7 +196,7 @@ func (l Link) Unknown() bool {
 
 func (l Link) effectiveRTT() uint32 {
 	if l.RTTus == 0 {
-		return 1000
+		return microsPerMillisecond
 	}
 	return QuantizeRTT(l.RTTus)
 }
@@ -214,7 +224,7 @@ const (
 func QuantizeRTT(us uint32) uint32 {
 	us = min(us, RTTMaxUs)
 	if us < RTTFineUs {
-		return max(us/1000*1000, 1)
+		return max(us/microsPerMillisecond*microsPerMillisecond, 1)
 	}
 	// Octave [RTTFineUs<<k, RTTFineUs<<(k+1)) has steps of 2000<<k µs.
 	k := bits.Len32(us/RTTFineUs) - 1
@@ -223,13 +233,13 @@ func QuantizeRTT(us uint32) uint32 {
 }
 func (l Link) throughput(c Class) float64 {
 	t := math.MaxFloat64
-	loss := min(l.LossPPM, 1_000_000)
+	loss := min(l.LossPPM, partsPerMillion)
 	if c == Realtime && l.NoDatagram {
-		loss = min(loss*RealtimeLossFactor, 1_000_000)
+		loss = min(loss*RealtimeLossFactor, partsPerMillion)
 	}
 	if loss > 0 {
-		rtt := float64(l.effectiveRTT()) / 1e6
-		p := float64(min(loss, 1_000_000)) / 1e6
+		rtt := float64(l.effectiveRTT()) / microsPerSecond
+		p := float64(min(loss, partsPerMillion)) / partsPerMillion
 		t = mss * mathisC / (rtt * math.Sqrt(p))
 	}
 	if l.RateBps > 0 {
@@ -256,6 +266,16 @@ func (s *microseconds) add(hi, lo uint64) {
 	s.hi += hi + carry
 }
 
+func (s *microseconds) addBias(bias int64) {
+	// Sign-extend the signed bias into the two-word sum.
+	low := uint64(bias & math.MaxInt64)
+	if bias < 0 {
+		s.add(math.MaxUint64, low|biasSignBit)
+		return
+	}
+	s.add(0, low)
+}
+
 // Path is the cost of a path of links for class c (µs, at least 1); see
 // the package comment for its terms.
 func Path(ls []Link, c Class) uint64 {
@@ -276,19 +296,19 @@ func Path(ls []Link, c Class) uint64 {
 		remainder += (fee % mib) * ref
 		total.add(0, uint64(l.effectiveRTT())+uint64(l.QueueUs)+remainder/mib)
 		remainder %= mib
-		total.add(uint64(l.BiasUs>>63), uint64(l.BiasUs))
+		total.addBias(l.BiasUs)
 		if l.Fee.Exhausted {
 			extra = Exhausted
 		}
 	}
 	if tput < math.MaxFloat64 {
-		whole, frac := math.Modf(float64(ref) / tput * 1e6)
+		whole, frac := math.Modf(float64(ref) / tput * microsPerSecond)
 		total.add(0, uint64(whole))
 		if frac >= float64(mib-remainder)/mib {
 			total.add(0, 1)
 		}
 	}
-	if int64(total.hi) < 0 {
+	if total.hi&biasSignBit != 0 {
 		return 1 + extra
 	}
 	if total.hi != 0 || total.lo >= Exhausted {
@@ -322,7 +342,7 @@ func Band(us uint64) uint8 {
 	if us >= Exhausted {
 		return BandExhausted
 	}
-	b := math.Round(3 * math.Log2(1+float64(us)/100))
+	b := math.Round(bandsPerOctave * math.Log2(1+float64(us)/bandBaseUs))
 	return uint8(min(b, BandMax))
 }
 
@@ -332,5 +352,5 @@ func BandUs(b uint8) uint64 {
 	if b >= BandExhausted {
 		return Exhausted
 	}
-	return uint64(math.Round(100 * (math.Exp2(float64(b)/3) - 1)))
+	return uint64(math.Round(bandBaseUs * (math.Exp2(float64(b)/bandsPerOctave) - 1)))
 }

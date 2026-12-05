@@ -21,6 +21,32 @@ import (
 	"github.com/djylb/pathcost/route"
 )
 
+const (
+	microsPerMillisecond  = 1000
+	ppmPerPercent         = 10_000
+	bytesPerSecondPerMbps = 125_000
+	maxRateExclusive      = 1 << 64
+	maxDurationExclusive  = 1 << 63
+	traceColumns          = 2
+	scenarioStart         = 1 // ms; 0 is "no report"
+)
+
+var (
+	errUsage            = errors.New("usage: pathsim [-json] scenario.json | -replay trace.txt (\"-\": stdin)")
+	errTrailingData     = errors.New("scenario: trailing data")
+	errDuplicateNode    = errors.New("duplicate node")
+	errInvalidPair      = errors.New("invalid or duplicate pair")
+	errPairMode         = errors.New("invalid pair mode")
+	errUnknownNode      = errors.New("unknown node")
+	errLinkEndpoints    = errors.New("invalid endpoints")
+	errMeasurementRange = errors.New("measurement out of range")
+	errStepTime         = errors.New("at_ms out of range")
+	errRecheck          = errors.New("recheck did not advance")
+	errTraceColumns     = errors.New("want <ms> <rtt_ms>|lost")
+	errTraceTime        = errors.New("negative time")
+	errTraceRTT         = errors.New("bad rtt")
+)
+
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		// The command is already failing and stderr is its diagnostic stream.
@@ -105,16 +131,16 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	asJSON := fs.Bool("json", false, "print JSON lines instead of text")
 	replay := fs.Bool("replay", false, "replay a probe trace instead of a scenario")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("parse flags: %w", err)
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: pathsim [-json] scenario.json | -replay trace.txt (\"-\": stdin)")
+		return errUsage
 	}
 	in := stdin
 	if p := fs.Arg(0); p != "-" {
 		f, err := os.Open(p)
 		if err != nil {
-			return err
+			return fmt.Errorf("open input: %w", err)
 		}
 		defer func() { _ = f.Close() }()
 		in = f
@@ -122,12 +148,20 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if *replay {
 		return replayTrace(in, stdout)
 	}
+	sc, err := readScenario(in)
+	if err != nil {
+		return err
+	}
+	return simulate(&sc, stdout, *asJSON)
+}
+
+func readScenario(in io.Reader) (Scenario, error) {
 	var sc Scenario
 	reader := &scenarioReader{src: in}
 	dec := json.NewDecoder(reader)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&sc); err != nil {
-		return fmt.Errorf("scenario: %w", err)
+		return sc, fmt.Errorf("scenario: %w", err)
 	}
 	tail := bufio.NewReader(io.MultiReader(dec.Buffered(), reader))
 	for {
@@ -136,13 +170,13 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("scenario: %w", err)
+			return sc, fmt.Errorf("scenario: %w", err)
 		}
 		if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
-			return errors.New("scenario: trailing data")
+			return sc, errTrailingData
 		}
 	}
-	return simulate(&sc, stdout, *asJSON)
+	return sc, nil
 }
 
 // A decoder may finish the object using bytes returned with a read error.
@@ -157,6 +191,9 @@ func (r *scenarioReader) Read(p []byte) (int, error) {
 		return 0, r.err
 	}
 	n, err := r.src.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		err = fmt.Errorf("read input: %w", err)
+	}
 	r.err = err
 	return n, err
 }
@@ -166,9 +203,27 @@ func (sc *Scenario) Topo() (*route.Topo, error) {
 	t := route.Topo{Nodes: map[route.NodeID]route.Node{}, Cover: map[route.Edge]route.Cover{},
 		MaxHops: sc.MaxHops, Candidates: sc.Candidates, ProbeIntervalMS: sc.ProbeIntervalMS,
 		Switch: pathcost.Hysteresis{GainPct: sc.Switch.GainPct, Hold: sc.Switch.Hold}}
+	if err := sc.addNodes(&t); err != nil {
+		return nil, err
+	}
+	if err := sc.addPairs(&t); err != nil {
+		return nil, err
+	}
+	ds, err := sc.demands(&t)
+	if err != nil {
+		return nil, err
+	}
+	if err := sc.validateMeasurements(&t); err != nil {
+		return nil, err
+	}
+	t.Demand = route.SortDemand(ds)
+	return new(t.Norm()), nil
+}
+
+func (sc *Scenario) addNodes(t *route.Topo) error {
 	for _, n := range sc.Nodes {
 		if _, dup := t.Nodes[n.ID]; dup {
-			return nil, fmt.Errorf("node %d twice", n.ID)
+			return fmt.Errorf("%w: %d", errDuplicateNode, n.ID)
 		}
 		x := route.Node{ID: n.ID, Active: true, Transit: !n.NoTransit, BiasUs: n.BiasUs}
 		scar, ex := pathcost.Progress(n.QuotaUsed, n.Quota, n.ElapsedPPM)
@@ -177,22 +232,20 @@ func (sc *Scenario) Topo() (*route.Topo, error) {
 		}
 		t.Nodes[n.ID] = x
 	}
+	return nil
+}
+
+func (sc *Scenario) addPairs(t *route.Topo) error {
 	seen := map[route.Edge]bool{}
 	for _, p := range sc.Pairs {
 		e := route.MakeEdge(p.A, p.B)
-		if seen[e] || p.A == p.B || !t.Nodes[p.A].Active || !t.Nodes[p.B].Active {
-			return nil, fmt.Errorf("invalid or duplicate pair %v", e)
+		if seen[e] || !validEndpoints(t, p.A, p.B) {
+			return fmt.Errorf("%w %v", errInvalidPair, e)
 		}
 		seen[e] = true
-		var m route.LinkMode
-		switch p.Mode {
-		case "", "auto":
-		case "must":
-			m = route.LinkMust
-		case "forbid":
-			m = route.LinkForbid
-		default:
-			return nil, fmt.Errorf("pair %v: mode %q", e, p.Mode)
+		m, err := pairMode(p.Mode)
+		if err != nil {
+			return fmt.Errorf("pair %v: %w", e, err)
 		}
 		if m != route.LinkAuto || p.BiasUs != 0 {
 			t.Cover[e] = route.Cover{Mode: m, BiasUs: p.BiasUs}
@@ -204,12 +257,30 @@ func (sc *Scenario) Topo() (*route.Topo, error) {
 			t.Exhausted[e] = struct{}{}
 		}
 	}
+	return nil
+}
+
+func pairMode(mode string) (route.LinkMode, error) {
+	switch mode {
+	case "", "auto":
+		return route.LinkAuto, nil
+	case "must":
+		return route.LinkMust, nil
+	case "forbid":
+		return route.LinkForbid, nil
+	default:
+		return route.LinkAuto, fmt.Errorf("%w %q", errPairMode, mode)
+	}
+}
+
+func (sc *Scenario) demands(t *route.Topo) ([]route.Demand, error) {
 	var ds []route.Demand
+
 	for _, d := range sc.Demand {
 		for _, group := range [][]route.NodeID{{d.Src, d.Dst}, d.Allow, d.Via} {
 			for _, id := range group {
 				if !t.Nodes[id].Active {
-					return nil, fmt.Errorf("demand %d->%d: unknown node %d", d.Src, d.Dst, id)
+					return nil, fmt.Errorf("demand %d->%d: %w %d", d.Src, d.Dst, errUnknownNode, id)
 				}
 			}
 		}
@@ -224,30 +295,42 @@ func (sc *Scenario) Topo() (*route.Topo, error) {
 			}
 		}
 	}
-	validate := func(ls []LinkJSON) error {
-		for i, l := range ls {
-			if l.A == l.B || !t.Nodes[l.A].Active || !t.Nodes[l.B].Active {
-				return fmt.Errorf("links[%d]: invalid endpoints %d-%d", i, l.A, l.B)
-			}
-			if !(l.RTTms >= 0 && l.RTTms*1000 <= math.MaxUint32 && l.QueueMs >= 0 && l.QueueMs*1000 <= math.MaxUint32 && l.RateMbps >= 0 && l.RateMbps*125000 < math.Exp2(64) && l.LossPct >= 0 && l.LossPct <= 100) {
-				return fmt.Errorf("links[%d]: measurement out of range", i)
-			}
+	return ds, nil
+}
+
+func validEndpoints(t *route.Topo, a, b route.NodeID) bool {
+	return a != b && t.Nodes[a].Active && t.Nodes[b].Active
+}
+
+func validateLinks(t *route.Topo, ls []LinkJSON) error {
+	for i, l := range ls {
+		if !validEndpoints(t, l.A, l.B) {
+			return fmt.Errorf("links[%d]: %w %d-%d", i, errLinkEndpoints, l.A, l.B)
 		}
-		return nil
+		if !l.measurementInRange() {
+			return fmt.Errorf("links[%d]: %w", i, errMeasurementRange)
+		}
 	}
-	if err := validate(sc.Links); err != nil {
-		return nil, err
+	return nil
+}
+
+func (l LinkJSON) measurementInRange() bool {
+	return l.RTTms >= 0 && l.RTTms*microsPerMillisecond <= math.MaxUint32 && l.QueueMs >= 0 && l.QueueMs*microsPerMillisecond <= math.MaxUint32 && l.RateMbps >= 0 && l.RateMbps*bytesPerSecondPerMbps < maxRateExclusive && l.LossPct >= 0 && l.LossPct <= 100
+}
+
+func (sc *Scenario) validateMeasurements(t *route.Topo) error {
+	if err := validateLinks(t, sc.Links); err != nil {
+		return err
 	}
 	for i, s := range sc.Steps {
 		if s.AtMS < 0 || s.AtMS == math.MaxInt64 {
-			return nil, fmt.Errorf("steps[%d].at_ms out of range", i)
+			return fmt.Errorf("steps[%d].%w", i, errStepTime)
 		}
-		if err := validate(s.Links); err != nil {
-			return nil, fmt.Errorf("steps[%d]: %w", i, err)
+		if err := validateLinks(t, s.Links); err != nil {
+			return fmt.Errorf("steps[%d]: %w", i, err)
 		}
 	}
-	t.Demand = route.SortDemand(ds)
-	return new(t.Norm()), nil
+	return nil
 }
 
 func sorted(s []route.NodeID) []route.NodeID {
@@ -270,13 +353,13 @@ func apply(lt route.LinkTable, ls []LinkJSON, now int64) []route.Edge {
 			delete(lt, e)
 			continue
 		}
-		m := route.LinkMeas{Up: !l.Down, RTTus: uint32(l.RTTms * 1000), LossPPM: uint32(l.LossPct * 10_000),
-			QueueUs: uint32(l.QueueMs * 1000), NoDatagram: l.NoDatagram, At: now}
+		m := route.LinkMeas{Up: !l.Down, RTTus: uint32(l.RTTms * microsPerMillisecond), LossPPM: uint32(l.LossPct * ppmPerPercent),
+			QueueUs: uint32(l.QueueMs * microsPerMillisecond), NoDatagram: l.NoDatagram, At: now}
 		m.ProbeAt = now
 		if m.Up && m.RTTus != 0 {
 			m.ProbeRTTus = uint32(min(uint64(m.RTTus)+uint64(m.QueueUs), 1<<32-1))
 		}
-		rate := uint64(l.RateMbps * 125000)
+		rate := uint64(l.RateMbps * bytesPerSecondPerMbps)
 		var s [2]route.LinkMeas
 		for i := range s {
 			x := m
@@ -312,7 +395,10 @@ type pathJSON struct {
 }
 
 func visiblePaths(ps route.PathSet) []pathJSON {
-	var paths []pathJSON
+	if len(ps.Paths) == 0 {
+		return nil
+	}
+	paths := make([]pathJSON, 0, len(ps.Paths))
 	for i, p := range ps.Paths {
 		why := ""
 		if i < len(ps.Why) {
@@ -325,102 +411,131 @@ func visiblePaths(ps route.PathSet) []pathJSON {
 
 // simulate runs the scenario: the initial computation, then each step and
 // every pending hysteresis deadline. Measurements at a deadline apply first.
-func simulate(sc *Scenario, w io.Writer, asJSON bool) (err error) {
+func simulate(sc *Scenario, w io.Writer, asJSON bool) error {
 	tp, err := sc.Topo()
 	if err != nil {
 		return err
 	}
 	slices.SortStableFunc(sc.Steps, func(a, b StepJSON) int { return cmp.Compare(a.AtMS, b.AtMS) })
-	const start = 1 // ms; 0 is "no report"
-	lt := route.LinkTable{}
-	apply(lt, sc.Links, start)
-	keep := tp.KeepaliveMS()
-	var prev *route.PathTable
-	out := bufio.NewWriter(w)
-	defer flush(out, &err)
+	return withBufferedOutput(w, func(out *bufio.Writer) error {
+		return simulateSteps(sc, tp, func(e event) error { return writeEvent(out, e, asJSON) })
+	})
+}
 
-	emit := func(e event) error {
-		if asJSON {
-			b, err := json.Marshal(e)
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Fprintf(out, "%s\n", b)
-			return err
-		}
+func writeEvent(out *bufio.Writer, e event, asJSON bool) error {
+	if !asJSON {
 		return printText(out, e)
 	}
-	step := func(now int64, changed map[route.Edge]struct{}, all bool) error {
-		// refresh every report: the scenario's measurements hold until changed
-		for e, s := range lt {
-			for i := range s {
-				if s[i].At != 0 && now-s[i].At > keep/2 {
-					s[i].At = now
-				}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return fmt.Errorf("encode event: %w", err)
+	}
+	_, err = fmt.Fprintf(out, "%s\n", b)
+	return outputError(err)
+}
+
+func refreshReports(lt route.LinkTable, now, keep int64) {
+	// The scenario's measurements hold until changed.
+	for e, sides := range lt {
+		for i := range sides {
+			if sides[i].At != 0 && now-sides[i].At > keep/2 {
+				sides[i].At = now
 			}
-			lt[e] = s
 		}
+		lt[e] = sides
+	}
+}
+
+func publishStep(tp *route.Topo, prev, pt *route.PathTable, now int64, all bool, emit func(event) error) error {
+	for _, d := range tp.Demand {
+		ps, _ := pt.SetOf(d)
+		old, _ := prev.SetOf(d)
+		e := event{AtMS: now - scenarioStart, Src: d.Src, Dst: d.Dst, Via: d.Via, Allow: d.Allow, PreferFirst: ps.PreferFirst}
+		if firstChanged(old, ps) {
+			change := e
+			change.Kind, change.From, change.To = "switch", first(old), first(ps)
+			if err := emit(change); err != nil {
+				return err
+			}
+		}
+		paths := visiblePaths(ps)
+		if all || prev == nil || old.PreferFirst != ps.PreferFirst || !reflect.DeepEqual(visiblePaths(old), paths) {
+			e.Kind, e.Paths = "paths", paths
+			if err := emit(e); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func firstChanged(old, current route.PathSet) bool {
+	from, to := first(old), first(current)
+	return from != nil && to != nil && !slices.Equal(from, to)
+}
+
+func simulateSteps(sc *Scenario, tp *route.Topo, emit func(event) error) error {
+	lt := route.LinkTable{}
+	apply(lt, sc.Links, scenarioStart)
+	keep := tp.KeepaliveMS()
+	var prev *route.PathTable
+	step := func(now int64, changed map[route.Edge]struct{}, all bool) error {
+		refreshReports(lt, now, keep)
 		pt, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now, Changed: changed}, prev, prev == nil)
-		for _, d := range tp.Demand {
-			ps, _ := pt.SetOf(d)
-			old, _ := prev.SetOf(d)
-			if prev != nil && first(old) != nil && first(ps) != nil && !slices.Equal(first(old), first(ps)) {
-				if err := emit(event{AtMS: now - start, Kind: "switch", Src: d.Src, Dst: d.Dst, Via: d.Via, Allow: d.Allow, PreferFirst: ps.PreferFirst, From: first(old), To: first(ps)}); err != nil {
-					return err
-				}
-			}
-			paths := visiblePaths(ps)
-			if all || prev == nil || old.PreferFirst != ps.PreferFirst || !reflect.DeepEqual(visiblePaths(old), paths) {
-				e := event{AtMS: now - start, Kind: "paths", Src: d.Src, Dst: d.Dst, Via: d.Via, Allow: d.Allow, PreferFirst: ps.PreferFirst, Paths: paths}
-				if err := emit(e); err != nil {
-					return err
-				}
-			}
+		if err := publishStep(tp, prev, pt, now, all, emit); err != nil {
+			return err
 		}
 		prev = pt
 		return nil
 	}
-	i := 0
-	for i < len(sc.Steps) && sc.Steps[i].AtMS == 0 {
-		apply(lt, sc.Steps[i].Links, start)
-		i++
-	}
-	if err := step(start, nil, true); err != nil {
+	i, _ := applyAt(lt, sc.Steps, scenarioStart)
+	if err := step(scenarioStart, nil, true); err != nil {
 		return err
 	}
 	recheck := func(until int64) error {
-		for prev.Recheck != 0 && prev.Recheck <= until {
-			due := prev.Recheck
-			if err := step(due, map[route.Edge]struct{}{}, false); err != nil {
-				return err
-			}
-			if prev.Recheck != 0 && prev.Recheck <= due {
-				return errors.New("recheck did not advance")
-			}
-		}
-		return nil
+		return recheckUntil(until, func() int64 { return prev.Recheck }, func(due int64) error {
+			return step(due, map[route.Edge]struct{}{}, false)
+		})
 	}
+
 	for i < len(sc.Steps) {
 		s := sc.Steps[i]
-		at := start + s.AtMS
+		at := scenarioStart + s.AtMS
 		if err := recheck(at - 1); err != nil {
 			return err
 		}
-		changed := map[route.Edge]struct{}{}
-		for i < len(sc.Steps) && sc.Steps[i].AtMS == s.AtMS {
-			for _, e := range apply(lt, sc.Steps[i].Links, at) {
-				changed[e] = struct{}{}
-			}
-			i++
-		}
+		count, changed := applyAt(lt, sc.Steps[i:], at)
+		i += count
 		if err := step(at, changed, false); err != nil {
 			return err
 		}
 	}
-	if err := recheck(math.MaxInt64); err != nil {
-		return err
+	return recheck(math.MaxInt64)
+}
+
+func recheckUntil(until int64, deadline func() int64, step func(int64) error) error {
+	for due := deadline(); due != 0 && due <= until; due = deadline() {
+		if err := step(due); err != nil {
+			return err
+		}
+		if next := deadline(); next != 0 && next <= due {
+			return errRecheck
+		}
 	}
 	return nil
+}
+
+func applyAt(lt route.LinkTable, steps []StepJSON, at int64) (int, map[route.Edge]struct{}) {
+	changed := map[route.Edge]struct{}{}
+	for i, s := range steps {
+		if s.AtMS != at-scenarioStart {
+			return i, changed
+		}
+		for _, e := range apply(lt, s.Links, at) {
+			changed[e] = struct{}{}
+		}
+	}
+	return len(steps), changed
 }
 
 func first(ps route.PathSet) []route.NodeID {
@@ -443,18 +558,18 @@ func printText(w io.Writer, e event) error {
 	}
 	if e.Kind == "switch" {
 		_, err := fmt.Fprintf(w, "%8d ms  switch %d→%d%s: %v → %v\n", e.AtMS, e.Src, e.Dst, via, e.From, e.To)
-		return err
+		return outputError(err)
 	}
 	if _, err := fmt.Fprintf(w, "%8d ms  %d→%d%s:\n", e.AtMS, e.Src, e.Dst, via); err != nil {
-		return err
+		return outputError(err)
 	}
 	if len(e.Paths) == 0 {
 		_, err := fmt.Fprintln(w, "             no path")
-		return err
+		return outputError(err)
 	}
 	for _, p := range e.Paths {
 		if _, err := fmt.Fprintf(w, "             %v  interactive %d us  bulk %d us  realtime %d us  (%s)\n", p.Hops, p.CostUs, p.BulkUs, p.RtUs, p.Why); err != nil {
-			return err
+			return outputError(err)
 		}
 	}
 	return nil
@@ -463,54 +578,83 @@ func printText(w io.Writer, e event) error {
 // replayTrace feeds probe outcomes (lines "<ms> <rtt_ms>" or "<ms> lost";
 // "#" comments) through a probe.Estimator and prints the estimate after
 // each, with the interactive cost of the link alone.
-func replayTrace(in io.Reader, w io.Writer) (err error) {
-	var e probe.Estimator
-	sc := bufio.NewScanner(in)
-	out := bufio.NewWriter(w)
-	defer flush(out, &err)
-
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			return fmt.Errorf("trace line %d: want <ms> <rtt_ms>|lost", n)
-		}
-		at, err := strconv.ParseInt(f[0], 10, 64)
-		if err != nil {
-			return fmt.Errorf("trace line %d: %w", n, err)
-		}
-		if at < 0 {
-			return fmt.Errorf("trace line %d: negative time", n)
-		}
-		if f[1] == "lost" {
-			e.Lost()
-		} else {
-			ms, err := strconv.ParseFloat(f[1], 64)
-			ns := ms * float64(time.Millisecond)
-			if err != nil || !(ns >= 1 && ns < math.Exp2(63)) {
-				return fmt.Errorf("trace line %d: bad rtt %q", n, f[1])
+func replayTrace(in io.Reader, w io.Writer) error {
+	return withBufferedOutput(w, func(out *bufio.Writer) error {
+		var e probe.Estimator
+		sc := bufio.NewScanner(in)
+		for n := 1; sc.Scan(); n++ {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
 			}
-			e.Probe(time.Duration(ns))
+			if err := replayLine(out, &e, line); err != nil {
+				return fmt.Errorf("trace line %d: %w", n, err)
+			}
 		}
-		cost := uint64(0)
-		if e.Up() {
-			cost = pathcost.Edge(e.Link(), pathcost.Interactive)
+		if err := sc.Err(); err != nil {
+			return fmt.Errorf("read trace: %w", err)
 		}
-		if _, err := fmt.Fprintf(out, "%8d ms  up=%t rtt=%d us loss=%d ppm miss=%d cost=%d us\n", at, e.Up(), e.RTTus(), e.LossPPM(), e.Miss(), cost); err != nil {
-			return err
-		}
+		return nil
+	})
+}
+
+func replayLine(out io.Writer, e *probe.Estimator, line string) error {
+	f := strings.Fields(line)
+	if len(f) != traceColumns {
+		return errTraceColumns
 	}
-	if err := sc.Err(); err != nil {
+	at, err := strconv.ParseInt(f[0], 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse time: %w", err)
+	}
+	if at < 0 {
+		return errTraceTime
+	}
+	if err = applyOutcome(e, f[1]); err != nil {
 		return err
 	}
+	cost := uint64(0)
+	if e.Up() {
+		cost = pathcost.Edge(e.Link(), pathcost.Interactive)
+	}
+	_, err = fmt.Fprintf(out, "%8d ms  up=%t rtt=%d us loss=%d ppm miss=%d cost=%d us\n", at, e.Up(), e.RTTus(), e.LossPPM(), e.Miss(), cost)
+	return outputError(err)
+}
+
+func applyOutcome(e *probe.Estimator, outcome string) error {
+	if outcome == "lost" {
+		e.Lost()
+		return nil
+	}
+	ms, err := strconv.ParseFloat(outcome, 64)
+	ns := ms * float64(time.Millisecond)
+	if err != nil || !(ns >= 1 && ns < maxDurationExclusive) {
+		return fmt.Errorf("%w %q", errTraceRTT, outcome)
+	}
+	e.Probe(time.Duration(ns))
 	return nil
 }
 
-func flush(w *bufio.Writer, err *error) {
-	if e := w.Flush(); *err == nil {
-		*err = e
+func withBufferedOutput(w io.Writer, write func(*bufio.Writer) error) error {
+	out := bufio.NewWriter(w)
+	writing := true
+	defer func() {
+		if writing {
+			_ = out.Flush()
+		}
+	}()
+	err := write(out)
+	writing = false
+	flushErr := out.Flush()
+	if err != nil {
+		return err
 	}
+	return outputError(flushErr)
+}
+
+func outputError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("write output: %w", err)
 }

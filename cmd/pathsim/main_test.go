@@ -13,6 +13,10 @@ import (
 	"github.com/djylb/pathcost/route"
 )
 
+const replayFlag = "-replay"
+
+var errTestRead = errors.New("read failed")
+
 func runOut(t *testing.T, stdin string, args ...string) string {
 	t.Helper()
 	var b bytes.Buffer
@@ -25,6 +29,8 @@ func runOut(t *testing.T, stdin string, args ...string) string {
 // A degraded direct link is left only after the hold; a recovery within
 // the switch gain does not switch back.
 func TestDegradeSwitchesAfterHold(t *testing.T) {
+	t.Parallel()
+
 	var evs []event
 	for l := range strings.SplitSeq(strings.TrimSpace(runOut(t, "", "-json", "testdata/degrade.json")), "\n") {
 		var e event
@@ -49,6 +55,8 @@ func TestDegradeSwitchesAfterHold(t *testing.T) {
 }
 
 func TestAllPairsAndConstraints(t *testing.T) {
+	t.Parallel()
+
 	sc := `{"nodes":[{"id":1},{"id":2,"no_transit":true},{"id":3}],
 	  "pairs":[{"a":1,"b":3,"mode":"forbid"}],
 	  "links":[{"a":1,"b":2,"rtt_ms":1},{"a":2,"b":3,"rtt_ms":1},{"a":1,"b":3,"rtt_ms":1}]}`
@@ -62,6 +70,8 @@ func TestAllPairsAndConstraints(t *testing.T) {
 }
 
 func TestFeeAvoidedByBulk(t *testing.T) {
+	t.Parallel()
+
 	sc := `{"nodes":[{"id":1},{"id":2,"price_in":10,"price_out":10},{"id":3},{"id":4}],
 	  "demand":[{"src":1,"dst":3}],
 	  "links":[{"a":1,"b":2,"rtt_ms":1},{"a":2,"b":3,"rtt_ms":1},{"a":1,"b":4,"rtt_ms":2},{"a":4,"b":3,"rtt_ms":2}]}`
@@ -75,12 +85,14 @@ func TestFeeAvoidedByBulk(t *testing.T) {
 }
 
 func TestReplay(t *testing.T) {
-	out := runOut(t, "# t rtt\n0 10\n1000 lost\n2000 lost\n3000 lost\n4000 18\n", "-replay", "-")
+	t.Parallel()
+
+	out := runOut(t, "# t rtt\n0 10\n1000 lost\n2000 lost\n3000 lost\n4000 18\n", replayFlag, "-")
 	ls := strings.Split(strings.TrimSpace(out), "\n")
 	if len(ls) != 5 || !strings.Contains(ls[3], "up=false") || !strings.Contains(ls[4], "up=true rtt=11000") {
 		t.Fatal(out)
 	}
-	if err := run([]string{"-replay", "-"}, strings.NewReader("1 x\n"), &bytes.Buffer{}); err == nil {
+	if err := run([]string{replayFlag, "-"}, strings.NewReader("1 x\n"), &bytes.Buffer{}); err == nil {
 		t.Fatal("bad trace accepted")
 	}
 }
@@ -89,10 +101,12 @@ type failedWriter struct{}
 
 func (failedWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestFinalFlushAndInvalidInputs(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		input string
 		args  []string
-	}{{`{"nodes":[{"id":1},{"id":2}]}`, []string{"-"}}, {"1 1", []string{"-replay", "-"}}} {
+	}{{`{"nodes":[{"id":1},{"id":2}]}`, []string{"-"}}, {"1 1", []string{replayFlag, "-"}}} {
 		if err := run(tc.args, strings.NewReader(tc.input), failedWriter{}); !errors.Is(err, io.ErrClosedPipe) {
 			t.Fatal(err)
 		}
@@ -103,12 +117,14 @@ func TestFinalFlushAndInvalidInputs(t *testing.T) {
 		}
 	}
 	for _, s := range []string{"0 NaN", "0 +Inf", "-1 1", "0 1e30"} {
-		if run([]string{"-replay", "-"}, strings.NewReader(s), io.Discard) == nil {
+		if run([]string{replayFlag, "-"}, strings.NewReader(s), io.Discard) == nil {
 			t.Fatal(s)
 		}
 	}
 }
 func TestMultipleFinalDeadlines(t *testing.T) {
+	t.Parallel()
+
 	sc := Scenario{ProbeIntervalMS: 1000}
 	for i := route.NodeID(1); i <= 6; i++ {
 		sc.Nodes = append(sc.Nodes, NodeJSON{ID: i})
@@ -146,7 +162,9 @@ func TestMultipleFinalDeadlines(t *testing.T) {
 }
 
 func TestScenarioReadError(t *testing.T) {
-	err := errors.New("read failed")
+	t.Parallel()
+
+	err := errTestRead
 	for _, r := range []io.Reader{
 		io.MultiReader(strings.NewReader("{} "), iotest.ErrReader(err)),
 		io.MultiReader(strings.NewReader("{"+strings.Repeat(" ", 3583)), &closingBraceReader{err: err}),
@@ -170,6 +188,8 @@ func (r *closingBraceReader) Read(p []byte) (int, error) {
 }
 
 func TestTraceRequiresPositiveDuration(t *testing.T) {
+	t.Parallel()
+
 	for _, rtt := range []string{"0", "0.0000001"} {
 		if err := replayTrace(strings.NewReader("1 lost\n2 "+rtt), io.Discard); err == nil || !strings.Contains(err.Error(), "line 2") {
 			t.Fatalf("%s: %v", rtt, err)
@@ -178,6 +198,8 @@ func TestTraceRequiresPositiveDuration(t *testing.T) {
 }
 
 func TestHiddenLinkChangeEmitsNoEvent(t *testing.T) {
+	t.Parallel()
+
 	sc := Scenario{Nodes: []NodeJSON{{ID: 1}, {ID: 2}}, Demand: []DemandJSON{{Src: 1, Dst: 2}}, Links: []LinkJSON{{A: 1, B: 2, RTTms: 1}}, Steps: []StepJSON{{AtMS: 1, Links: []LinkJSON{{A: 1, B: 2, RTTms: 1, NoDatagram: true}}}}}
 	var out bytes.Buffer
 	if err := simulate(&sc, &out, true); err != nil {

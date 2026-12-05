@@ -1,4 +1,4 @@
-package route
+package route_test
 
 import (
 	"cmp"
@@ -7,10 +7,11 @@ import (
 	"testing"
 
 	"github.com/djylb/pathcost"
+	"github.com/djylb/pathcost/route"
 )
 
-func meas(lt LinkTable, a, b NodeID, m LinkMeas) {
-	e := MakeEdge(a, b)
+func meas(lt route.LinkTable, a, b route.NodeID, m route.LinkMeas) {
+	e := route.MakeEdge(a, b)
 	s := lt[e]
 	m.Up, m.At = true, now
 	s[e.Side(a)] = m
@@ -20,18 +21,20 @@ func meas(lt LinkTable, a, b NodeID, m LinkMeas) {
 // A relay beats a direct edge on loss for both
 // classes; the direct edge has no head start.
 func TestRelayBeatsLossyDirect(t *testing.T) {
-	tp := topo(3, Demand{Src: 1, Dst: 3})
-	lt := LinkTable{}
-	meas(lt, 1, 3, LinkMeas{RTTus: 10_000, LossPPM: 20_000})
-	meas(lt, 1, 2, LinkMeas{RTTus: 6_000})
-	meas(lt, 2, 3, LinkMeas{RTTus: 6_000})
-	pt, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	t.Parallel()
+
+	tp := topo(3, route.Demand{Src: 1, Dst: 3})
+	lt := route.LinkTable{}
+	meas(lt, 1, 3, route.LinkMeas{RTTus: 10_000, LossPPM: 20_000})
+	meas(lt, 1, 2, route.LinkMeas{RTTus: 6_000})
+	meas(lt, 2, 3, route.LinkMeas{RTTus: 6_000})
+	pt, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
 	ps := set(t, pt, 1, 3)
-	if !slices.Equal(ps.Paths[0].Hops, []NodeID{2, 3}) {
+	if !slices.Equal(ps.Paths[0].Hops, []route.NodeID{2, 3}) {
 		t.Fatalf("lossy direct first: %v %v", hops(ps), ps.Why)
 	}
 	for _, p := range ps.Paths {
-		if slices.Equal(p.Hops, []NodeID{3}) && (p.CostUs <= ps.Paths[0].CostUs || p.BulkCostUs <= ps.Paths[0].BulkCostUs) {
+		if slices.Equal(p.Hops, []route.NodeID{3}) && (p.CostUs <= ps.Paths[0].CostUs || p.BulkCostUs <= ps.Paths[0].BulkCostUs) {
 			t.Fatalf("costs %+v", ps.Paths)
 		}
 	}
@@ -43,18 +46,20 @@ func TestRelayBeatsLossyDirect(t *testing.T) {
 // by their flow's class), the per-direction rate taken from the sender's
 // outbound or the receiver's inbound report.
 func TestClassOrders(t *testing.T) {
-	tp := topo(3, Demand{Src: 1, Dst: 3})
-	lt := LinkTable{}
-	meas(lt, 1, 3, LinkMeas{RTTus: 5_000, RateOutBps: 20e6})
-	meas(lt, 1, 2, LinkMeas{RTTus: 4_000, RateOutBps: 100e6})
-	meas(lt, 3, 2, LinkMeas{RTTus: 4_000, RateInBps: 100e6}) // 2→3 as 3 receives it
+	t.Parallel()
+
+	tp := topo(3, route.Demand{Src: 1, Dst: 3})
+	lt := route.LinkTable{}
+	meas(lt, 1, 3, route.LinkMeas{RTTus: 5_000, RateOutBps: 20e6})
+	meas(lt, 1, 2, route.LinkMeas{RTTus: 4_000, RateOutBps: 100e6})
+	meas(lt, 3, 2, route.LinkMeas{RTTus: 4_000, RateInBps: 100e6}) // 2→3 as 3 receives it
 	tp.Candidates = 2
-	pt, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	pt, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
 	ps := set(t, pt, 1, 3)
-	if len(ps.Paths) != 2 || !slices.Equal(ps.Paths[0].Hops, []NodeID{3}) {
+	if len(ps.Paths) != 2 || !slices.Equal(ps.Paths[0].Hops, []route.NodeID{3}) {
 		t.Fatalf("interactive first: %v %v", hops(ps), ps.Why)
 	}
-	var direct, relay Path
+	var direct, relay route.Path
 	for _, p := range ps.Paths {
 		if len(p.Hops) == 1 {
 			direct = p
@@ -67,20 +72,94 @@ func TestClassOrders(t *testing.T) {
 	}
 	// the reverse direction 3→1 does not count for 1→3: a slow 3→1 rate
 	// changes nothing
-	meas(lt, 3, 1, LinkMeas{RTTus: 5_000, RateOutBps: 1})
-	pt2, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
-	if p := set(t, pt2, 1, 3).Paths; !slices.Equal(p[0].Hops, []NodeID{3}) {
+	meas(lt, 3, 1, route.LinkMeas{RTTus: 5_000, RateOutBps: 1})
+	pt2, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	if p := set(t, pt2, 1, 3).Paths; !slices.Equal(p[0].Hops, []route.NodeID{3}) {
 		t.Fatalf("reverse direction counted: %+v", p)
 	}
 }
 
 func TestCandidateClassWinners(t *testing.T) {
-	tp := topo(6, Demand{Src: 1, Dst: 6})
-	lt := LinkTable{}
+	t.Parallel()
+
+	tp, lt := classWinnerFixture()
+
+	for _, tc := range []struct {
+		name  string
+		limit int
+		want  [][]route.NodeID
+	}{
+		{"default", 0, [][]route.NodeID{{6}, {5, 6}, {4, 6}}},
+		{"one", 1, [][]route.NodeID{{6}}},
+		{"two prefer realtime over bulk", 2, [][]route.NodeID{{6}, {5, 6}}},
+		{"spare capacity", 4, [][]route.NodeID{{6}, {5, 6}, {4, 6}, {2, 6}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			topo := *tp
+			topo.Candidates = tc.limit
+			pt, _ := route.Compute(route.Inputs{Topo: &topo, Links: lt, Now: now}, nil, true)
+			ps := set(t, pt, 1, 6)
+			if got := hops(ps); !slices.EqualFunc(got, tc.want, slices.Equal) {
+				t.Fatalf("paths %v (%v), want %v", got, ps.Why, tc.want)
+			}
+		})
+	}
+}
+
+func TestPinnedRelayReservesClassSlots(t *testing.T) {
+	t.Parallel()
+	tp, lt := classWinnerFixture()
+
+	before := maps.Clone(lt)
+	up(before, 1, 2, 1)
+	up(before, 2, 6, 1)
+	prev, _ := route.Compute(route.Inputs{Topo: tp, Links: before, Now: now}, nil, true)
+	pt, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, prev, true)
+	want := [][]route.NodeID{{2, 6}, {5, 6}, {4, 6}}
+	if got := hops(set(t, pt, 1, 6)); !slices.EqualFunc(got, want, slices.Equal) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	// Fail the relay, then restore it as the direct fallback goes down.
+	failed := maps.Clone(before)
+	down(failed, 1, 2)
+	fallback, _ := route.Compute(route.Inputs{Topo: tp, Links: failed, Now: now + 1}, prev, false)
+	if got := set(t, fallback, 1, 6).Paths[0].Hops; !slices.Equal(got, []route.NodeID{6}) {
+		t.Fatalf("fallback %v", got)
+	}
+	restored := maps.Clone(lt)
+	up(restored, 1, 2, 100_000)
+	down(restored, 1, 6)
+	recovered, _ := route.Compute(route.Inputs{Topo: tp, Links: restored, Now: now + 2}, fallback, false)
+	ps := set(t, recovered, 1, 6)
+	if !ps.PreferFirst || !slices.EqualFunc(hops(ps), want, slices.Equal) {
+		t.Fatalf("recovered paths %v, prefer first %t, want %v", hops(ps), ps.PreferFirst, want)
+	}
+}
+
+func TestReducedLimitWhileHoldingFirst(t *testing.T) {
+	t.Parallel()
+	tp, lt := classWinnerFixture()
+
+	prev, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	tp.Candidates = 1
+	updated := maps.Clone(lt)
+	up(updated, 1, 5, 500)
+	up(updated, 5, 6, 500)
+	pt, _ := route.Compute(route.Inputs{Topo: tp, Links: updated, Now: now}, prev, true)
+	if got := hops(set(t, pt, 1, 6)); !slices.EqualFunc(got, [][]route.NodeID{{6}}, slices.Equal) || pt.Recheck == 0 {
+		t.Fatalf("paths %v, recheck %d, want the held first path within the new limit", got, pt.Recheck)
+	}
+}
+
+func classWinnerFixture() (*route.Topo, route.LinkTable) {
+	tp := topo(6, route.Demand{Src: 1, Dst: 6})
+	lt := route.LinkTable{}
 	// The direct path wins for interactive flows, relay 5 for realtime,
 	// and relay 4 for bulk. Relays 2 and 3 rank ahead of both class
 	// winners by interactive cost.
-	lossy := LinkMeas{RTTus: 10_000, LossPPM: 20_000, NoDatagram: true}
+	lossy := route.LinkMeas{RTTus: 10_000, LossPPM: 20_000, NoDatagram: true}
 	meas(lt, 1, 6, lossy)
 	meas(lt, 1, 2, lossy)
 	up(lt, 2, 6, 1_000)
@@ -88,87 +167,32 @@ func TestCandidateClassWinners(t *testing.T) {
 	up(lt, 3, 6, 2_000)
 	up(lt, 1, 4, 24_000)
 	up(lt, 4, 6, 24_000)
-	wide := LinkMeas{RTTus: 16_000, RateOutBps: 100e6}
+	wide := route.LinkMeas{RTTus: 16_000, RateOutBps: 100e6}
 	meas(lt, 1, 5, wide)
 	meas(lt, 5, 6, wide)
 
-	for _, tc := range []struct {
-		name  string
-		limit int
-		want  [][]NodeID
-	}{
-		{"default", 0, [][]NodeID{{6}, {5, 6}, {4, 6}}},
-		{"one", 1, [][]NodeID{{6}}},
-		{"two prefer realtime over bulk", 2, [][]NodeID{{6}, {5, 6}}},
-		{"spare capacity", 4, [][]NodeID{{6}, {5, 6}, {4, 6}, {2, 6}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			topo := *tp
-			topo.Candidates = tc.limit
-			pt, _ := Compute(Inputs{Topo: &topo, Links: lt, Now: now}, nil, true)
-			ps := set(t, pt, 1, 6)
-			if got := hops(ps); !slices.EqualFunc(got, tc.want, slices.Equal) {
-				t.Fatalf("paths %v (%v), want %v", got, ps.Why, tc.want)
-			}
-		})
-	}
-
-	t.Run("pinned relay reserves class slots", func(t *testing.T) {
-		before := maps.Clone(lt)
-		up(before, 1, 2, 1)
-		up(before, 2, 6, 1)
-		prev, _ := Compute(Inputs{Topo: tp, Links: before, Now: now}, nil, true)
-		pt, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, prev, true)
-		want := [][]NodeID{{2, 6}, {5, 6}, {4, 6}}
-		if got := hops(set(t, pt, 1, 6)); !slices.EqualFunc(got, want, slices.Equal) {
-			t.Fatalf("got %v want %v", got, want)
-		}
-		// Fail the relay, then restore it as the direct fallback goes down.
-		failed := maps.Clone(before)
-		down(failed, 1, 2)
-		fallback, _ := Compute(Inputs{Topo: tp, Links: failed, Now: now + 1}, prev, false)
-		if got := set(t, fallback, 1, 6).Paths[0].Hops; !slices.Equal(got, []NodeID{6}) {
-			t.Fatalf("fallback %v", got)
-		}
-		restored := maps.Clone(lt)
-		up(restored, 1, 2, 100_000)
-		down(restored, 1, 6)
-		recovered, _ := Compute(Inputs{Topo: tp, Links: restored, Now: now + 2}, fallback, false)
-		ps := set(t, recovered, 1, 6)
-		if !ps.PreferFirst || !slices.EqualFunc(hops(ps), want, slices.Equal) {
-			t.Fatalf("recovered paths %v, prefer first %t, want %v", hops(ps), ps.PreferFirst, want)
-		}
-	})
-	t.Run("reduced while holding first", func(t *testing.T) {
-		prev, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
-		tp.Candidates = 1
-		updated := maps.Clone(lt)
-		up(updated, 1, 5, 500)
-		up(updated, 5, 6, 500)
-		pt, _ := Compute(Inputs{Topo: tp, Links: updated, Now: now}, prev, true)
-		if got := hops(set(t, pt, 1, 6)); !slices.EqualFunc(got, [][]NodeID{{6}}, slices.Equal) || pt.Recheck == 0 {
-			t.Fatalf("paths %v, recheck %d, want the held first path within the new limit", got, pt.Recheck)
-		}
-	})
+	return tp, lt
 }
 
 func TestCandidateDiversityAfterClassWinners(t *testing.T) {
-	tp := topo(5, Demand{Src: 1, Dst: 5})
+	t.Parallel()
+
+	tp := topo(5, route.Demand{Src: 1, Dst: 5})
 	tp.MaxHops, tp.Candidates = 3, 4
-	lt := LinkTable{}
-	meas(lt, 1, 5, LinkMeas{RTTus: 1_000, RateOutBps: 20e6})
-	wide := LinkMeas{RTTus: 4_000, RateOutBps: 100e6}
+	lt := route.LinkTable{}
+	meas(lt, 1, 5, route.LinkMeas{RTTus: 1_000, RateOutBps: 20e6})
+	wide := route.LinkMeas{RTTus: 4_000, RateOutBps: 100e6}
 	meas(lt, 1, 2, wide)
 	meas(lt, 2, 5, wide)
 	meas(lt, 2, 3, wide)
 	meas(lt, 3, 5, wide)
-	meas(lt, 1, 4, LinkMeas{RTTus: 20_000, RateOutBps: 20e6})
-	meas(lt, 4, 5, LinkMeas{RTTus: 20_000, RateOutBps: 20e6})
-	pt, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	meas(lt, 1, 4, route.LinkMeas{RTTus: 20_000, RateOutBps: 20e6})
+	meas(lt, 4, 5, route.LinkMeas{RTTus: 20_000, RateOutBps: 20e6})
+	pt, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
 	ps := set(t, pt, 1, 5)
 	// Interactive and realtime share the direct path. The disjoint
 	// alternative precedes the cheaper one that shares the bulk path's first edge.
-	want := [][]NodeID{{5}, {2, 5}, {4, 5}, {2, 3, 5}}
+	want := [][]route.NodeID{{5}, {2, 5}, {4, 5}, {2, 3, 5}}
 	if got := hops(ps); !slices.EqualFunc(got, want, slices.Equal) {
 		t.Fatalf("paths %v (%v), want %v", got, ps.Why, want)
 	}
@@ -183,37 +207,39 @@ func TestCandidateDiversityAfterClassWinners(t *testing.T) {
 // pay it), and used when it is the only path; a spent quota is used only
 // without any other path, whatever the class.
 func TestFeeAvoided(t *testing.T) {
-	tp := topo(4, Demand{Src: 1, Dst: 3})
+	t.Parallel()
+
+	tp := topo(4, route.Demand{Src: 1, Dst: 3})
 	n2 := tp.Nodes[2]
-	n2.Fees = map[string]UplinkFee{"": {In: pathcost.FeeOf(0, 10, 0, false), Out: pathcost.FeeOf(0, 10, 0, false)}}
+	n2.Fees = map[string]route.UplinkFee{"": {In: pathcost.FeeOf(0, 10, 0, false), Out: pathcost.FeeOf(0, 10, 0, false)}}
 	tp.Nodes[2] = n2
-	lt := LinkTable{}
-	meas(lt, 1, 2, LinkMeas{RTTus: 1_000})
-	meas(lt, 2, 3, LinkMeas{RTTus: 1_000})
-	meas(lt, 1, 4, LinkMeas{RTTus: 2_000})
-	meas(lt, 4, 3, LinkMeas{RTTus: 2_000})
-	pt, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	lt := route.LinkTable{}
+	meas(lt, 1, 2, route.LinkMeas{RTTus: 1_000})
+	meas(lt, 2, 3, route.LinkMeas{RTTus: 1_000})
+	meas(lt, 1, 4, route.LinkMeas{RTTus: 2_000})
+	meas(lt, 4, 3, route.LinkMeas{RTTus: 2_000})
+	pt, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
 	ps := set(t, pt, 1, 3)
-	best := slices.MinFunc(ps.Paths, func(a, b Path) int { return cmp.Compare(a.BulkCostUs, b.BulkCostUs) })
-	if !slices.Equal(best.Hops, []NodeID{4, 3}) || !slices.Equal(ps.Paths[0].Hops, []NodeID{2, 3}) {
+	best := slices.MinFunc(ps.Paths, func(a, b route.Path) int { return cmp.Compare(a.BulkCostUs, b.BulkCostUs) })
+	if !slices.Equal(best.Hops, []route.NodeID{4, 3}) || !slices.Equal(ps.Paths[0].Hops, []route.NodeID{2, 3}) {
 		t.Fatalf("bulk avoids the priced relay, interactive takes the faster one: %+v", ps.Paths)
 	}
 	down(lt, 1, 4)
-	pt, _ = Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
-	if ps := set(t, pt, 1, 3); len(ps.Paths) == 0 || !slices.Equal(ps.Paths[0].Hops, []NodeID{2, 3}) {
+	pt, _ = route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	if ps := set(t, pt, 1, 3); len(ps.Paths) == 0 || !slices.Equal(ps.Paths[0].Hops, []route.NodeID{2, 3}) {
 		t.Fatalf("priced not used when needed: %v", hops(ps))
 	}
 	// spent quota: a 10× slower path wins; alone it is still used
-	n2.Fees = map[string]UplinkFee{"": {In: pathcost.Fee{Exhausted: true}, Out: pathcost.Fee{Exhausted: true}}}
+	n2.Fees = map[string]route.UplinkFee{"": {In: pathcost.Fee{Exhausted: true}, Out: pathcost.Fee{Exhausted: true}}}
 	tp.Nodes[2] = n2
-	meas(lt, 1, 4, LinkMeas{RTTus: 20_000})
-	pt, _ = Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
-	if ps := set(t, pt, 1, 3); !slices.Equal(ps.Paths[0].Hops, []NodeID{4, 3}) {
+	meas(lt, 1, 4, route.LinkMeas{RTTus: 20_000})
+	pt, _ = route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	if ps := set(t, pt, 1, 3); !slices.Equal(ps.Paths[0].Hops, []route.NodeID{4, 3}) {
 		t.Fatalf("exhausted first: %v", hops(ps))
 	}
 	down(lt, 1, 4)
-	pt, _ = Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
-	if ps := set(t, pt, 1, 3); len(ps.Paths) == 0 || !slices.Equal(ps.Paths[0].Hops, []NodeID{2, 3}) {
+	pt, _ = route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+	if ps := set(t, pt, 1, 3); len(ps.Paths) == 0 || !slices.Equal(ps.Paths[0].Hops, []route.NodeID{2, 3}) {
 		t.Fatalf("exhausted alone not used: %v", hops(ps))
 	}
 }
@@ -223,25 +249,27 @@ func TestFeeAvoided(t *testing.T) {
 // uplink of the carrier the dialling end dialled (the accepting end) and
 // the default uplink on the dialling end. Node and pair biases add.
 func TestFeeBothEnds(t *testing.T) {
-	tp := topo(2, Demand{Src: 1, Dst: 2})
-	f := func(in, out uint64) UplinkFee {
-		return UplinkFee{In: pathcost.FeeOf(1, in, 0, false), Out: pathcost.FeeOf(1, out, 0, false)}
+	t.Parallel()
+
+	tp := topo(2, route.Demand{Src: 1, Dst: 2})
+	f := func(in, out uint64) route.UplinkFee {
+		return route.UplinkFee{In: pathcost.FeeOf(1, in, 0, false), Out: pathcost.FeeOf(1, out, 0, false)}
 	}
 	n1, n2 := tp.Nodes[1], tp.Nodes[2]
-	n1.Fees = map[string]UplinkFee{"": f(1, 2), "b": f(100, 200)}
-	n2.Fees = map[string]UplinkFee{"": f(3, 4), "b": f(300, 400)}
+	n1.Fees = map[string]route.UplinkFee{"": f(1, 2), "b": f(100, 200)}
+	n2.Fees = map[string]route.UplinkFee{"": f(3, 4), "b": f(300, 400)}
 	n2.BiasUs = 70
 	tp.Nodes[1], tp.Nodes[2] = n1, n2
-	tp.Cover[MakeEdge(1, 2)] = Cover{BiasUs: 5}
-	lt := LinkTable{}
-	meas(lt, 1, 2, LinkMeas{RTTus: 1_000})
-	in := Inputs{Topo: tp, Links: lt, Now: now}
+	tp.Cover[route.MakeEdge(1, 2)] = route.Cover{BiasUs: 5}
+	lt := route.LinkTable{}
+	meas(lt, 1, 2, route.LinkMeas{RTTus: 1_000})
+	in := route.Inputs{Topo: tp, Links: lt, Now: now}
 	l, ok, _ := in.Link(1, 2)
 	if !ok || l.Fee.UsPerMiB != 2+3 || l.BiasUs != 75 {
 		t.Fatalf("defaults: 1 sends (2) + 2 receives (3), bias 5+70: %+v", l)
 	}
 	// 1 dialled 2's carrier on uplink b: 2's end is b
-	meas(lt, 1, 2, LinkMeas{RTTus: 1_000, Uplink: "b"})
+	meas(lt, 1, 2, route.LinkMeas{RTTus: 1_000, Uplink: "b"})
 	if l, _, _ = in.Link(1, 2); l.Fee.UsPerMiB != 2+300 {
 		t.Fatalf("1→2 over 2's uplink b: %+v", l)
 	}
