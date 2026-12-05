@@ -64,7 +64,7 @@ func TestAllPairsAndConstraints(t *testing.T) {
 func TestFeeAvoidedByBulk(t *testing.T) {
 	sc := `{"nodes":[{"id":1},{"id":2,"price_in":10,"price_out":10},{"id":3},{"id":4}],
 	  "demand":[{"src":1,"dst":3}],
-	  "links":[{"a":1,"b":2,"rtt_ms":1},{"a":2,"b":3,"rtt_ms":1},{"a":1,"b":4,"rtt_ms":1.8},{"a":4,"b":3,"rtt_ms":1.8}]}`
+	  "links":[{"a":1,"b":2,"rtt_ms":1},{"a":2,"b":3,"rtt_ms":1},{"a":1,"b":4,"rtt_ms":2},{"a":4,"b":3,"rtt_ms":2}]}`
 	var e event
 	if err := json.Unmarshal([]byte(runOut(t, sc, "-json", "-")), &e); err != nil {
 		t.Fatal(err)
