@@ -12,7 +12,9 @@
 //
 //	  - quality: the time to deliver the class's reference transfer — the
 //	    RTTs add up, the throughput is the narrowest edge's (the Mathis
-//	    bound of its RTT and loss, capped by its measured rate);
+//	    bound of its RTT and loss, capped by its measured rate); each RTT
+//	    enters as its bucket (QuantizeRTT), so jitter within a bucket
+//	    does not reorder paths;
 //	  - congestion: the measured queueing delay of the edges (the
 //	    saturation signal; no nominal bandwidth is configured);
 //	  - marginal fee: the unit price of the bytes over the path (per GiB,

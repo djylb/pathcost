@@ -107,15 +107,15 @@ func TestThirdPathDuringRecovery(t *testing.T) {
 	tp := topo(4, Demand{Src: 1, Dst: 4})
 	tp.ProbeIntervalMS = 1
 	lt := LinkTable{}
-	up(lt, 1, 4, 10)
-	up(lt, 1, 2, 100)
-	up(lt, 2, 4, 100)
+	up(lt, 1, 4, 1_000)
+	up(lt, 1, 2, 10_000)
+	up(lt, 2, 4, 10_000)
 	in := Inputs{Topo: tp, Links: lt, Now: now}
 	pt, _ := Compute(in, nil, false)
 	down(lt, 1, 4)
 	pt, _ = Compute(in, pt, false)
-	up(lt, 1, 3, 20)
-	up(lt, 3, 4, 20)
+	up(lt, 1, 3, 2_000)
+	up(lt, 3, 4, 2_000)
 	pt, _ = Compute(in, pt, false)
 	if pt.Recheck != now+3 {
 		t.Fatal(pt.Recheck)

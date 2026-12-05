@@ -154,7 +154,8 @@ func Progress(used, quota uint64, elapsedPPM uint32) (scarcity uint32, exhausted
 // Link is one edge in one direction, as measured and configured.
 type Link struct {
 	// RTTus is the smoothed round trip with the queueing part taken out
-	// (at least the minimum RTT); 0: unknown, treated as 1 ms.
+	// (at least the minimum RTT); 0: unknown, treated as 1 ms. The field
+	// holds the observation; the cost reads it through QuantizeRTT.
 	RTTus uint32
 	// LossPPM is the loss rate in parts per million (transport
 	// retransmission statistics or probe loss).
@@ -187,7 +188,38 @@ func (l Link) effectiveRTT() uint32 {
 	if l.RTTus == 0 {
 		return 1000
 	}
-	return l.RTTus
+	return QuantizeRTT(l.RTTus)
+}
+
+// RTT buckets: the cost reads a round trip only through QuantizeRTT, so
+// jitter inside a bucket cannot reorder paths and a move across a
+// boundary is left to Hysteresis.
+const (
+	// RTTFineUs is where the 1 ms buckets end: below it a bucket starts
+	// at each whole millisecond.
+	RTTFineUs = 16_000
+	// RTTOctaveSteps is the number of equal buckets in each doubling
+	// from RTTFineUs: 16 to 32 ms in 2 ms steps, 32 to 64 ms in 4 ms
+	// steps, and so on; each bucket includes its lower bound.
+	RTTOctaveSteps = 8
+	// RTTMaxUs caps the round trip the cost sees (60 s).
+	RTTMaxUs = 60_000_000
+)
+
+// QuantizeRTT is the lower bound of the bucket of a round trip in µs,
+// at least 1 µs, after capping it at RTTMaxUs: below RTTFineUs a bucket
+// is 1 ms wide, above it each doubling has RTTOctaveSteps equal buckets.
+// The top bucket, [57.344 s, 60 s], yields 57 344 000. It is pure
+// integer arithmetic, so a replay of the same samples scores alike.
+func QuantizeRTT(us uint32) uint32 {
+	us = min(us, RTTMaxUs)
+	if us < RTTFineUs {
+		return max(us/1000*1000, 1)
+	}
+	// Octave [RTTFineUs<<k, RTTFineUs<<(k+1)) has steps of 2000<<k µs.
+	k := bits.Len32(us/RTTFineUs) - 1
+	step := uint32(RTTFineUs / RTTOctaveSteps << k)
+	return us / step * step
 }
 func (l Link) throughput(c Class) float64 {
 	t := math.MaxFloat64

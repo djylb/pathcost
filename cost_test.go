@@ -183,7 +183,7 @@ func TestArithmeticBoundaries(t *testing.T) {
 
 func TestBiasCancellation(t *testing.T) {
 	const high = 1<<63 - 1
-	if got := Path([]Link{{RTTus: 100, BiasUs: high}, {RTTus: 100, BiasUs: -high + 5}}, Interactive); got != 205 {
+	if got := Path([]Link{{RTTus: 1000, BiasUs: high}, {RTTus: 1000, BiasUs: -high + 5}}, Interactive); got != 2005 {
 		t.Fatal(got)
 	}
 	if AddBias(high, high) != high || AddBias(-high-1, -high-1) != -high-1 {
@@ -199,23 +199,23 @@ func TestFeeCancellation(t *testing.T) {
 		want  uint64
 	}{
 		{"single microsecond", Bulk, []Link{
-			{RTTus: 100, Fee: Fee{UsPerMiB: 1 << 49}, BiasUs: -(1 << 53) - 1},
-			{RTTus: 100, Fee: Fee{UsPerMiB: 1 << 49}},
-		}, 199},
+			{RTTus: 1000, Fee: Fee{UsPerMiB: 1 << 49}, BiasUs: -(1 << 53) - 1},
+			{RTTus: 1000, Fee: Fee{UsPerMiB: 1 << 49}},
+		}, 1999},
 		{"whole word carry", Bulk, []Link{
-			{RTTus: 100, Fee: Fee{UsPerMiB: 1 << 61}, BiasUs: math.MinInt64},
-			{RTTus: 100, BiasUs: math.MinInt64},
-		}, 200},
+			{RTTus: 1000, Fee: Fee{UsPerMiB: 1 << 61}, BiasUs: math.MinInt64},
+			{RTTus: 1000, BiasUs: math.MinInt64},
+		}, 2000},
 		{"fraction below whole microsecond", Interactive, []Link{
-			{RTTus: 100, Fee: Fee{UsPerMiB: math.MaxUint64}, BiasUs: -(1 << 58)},
-		}, 99},
+			{RTTus: 1000, Fee: Fee{UsPerMiB: math.MaxUint64}, BiasUs: -(1 << 58)},
+		}, 999},
 		{"fraction carried across links", Realtime, []Link{
-			{RTTus: 100, Fee: Fee{UsPerMiB: math.MaxUint64}, BiasUs: -(1 << 58)},
-			{RTTus: 100, Fee: Fee{UsPerMiB: 1}},
-		}, 200},
+			{RTTus: 1000, Fee: Fee{UsPerMiB: math.MaxUint64}, BiasUs: -(1 << 58)},
+			{RTTus: 1000, Fee: Fee{UsPerMiB: 1}},
+		}, 2000},
 		{"fraction carried into transfer time", Interactive, []Link{
-			{RTTus: 100, Fee: Fee{UsPerMiB: 32}, RateBps: 2 * refInteractive * 1_000_000},
-		}, 101},
+			{RTTus: 1000, Fee: Fee{UsPerMiB: 32}, RateBps: 2 * refInteractive * 1_000_000},
+		}, 1001},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Path(tc.links, tc.class); got != tc.want {

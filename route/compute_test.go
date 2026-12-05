@@ -200,11 +200,11 @@ func TestHopsAndTransit(t *testing.T) {
 func TestVia(t *testing.T) {
 	tp := topo(4, Demand{Src: 1, Dst: 4, Via: []NodeID{2, 3}}, Demand{Src: 1, Dst: 4, Via: []NodeID{1}})
 	lt := LinkTable{}
-	up(lt, 1, 4, 10)
-	up(lt, 1, 2, 100)
-	up(lt, 2, 4, 100)
-	up(lt, 1, 3, 50)
-	up(lt, 3, 4, 50)
+	up(lt, 1, 4, 1_000)
+	up(lt, 1, 2, 10_000)
+	up(lt, 2, 4, 10_000)
+	up(lt, 1, 3, 5_000)
+	up(lt, 3, 4, 5_000)
 	pt, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
 	if ps := set(t, pt, 1, 4, 2, 3); !slices.Equal(ps.Paths[0].Hops, []NodeID{3, 4}) || slices.ContainsFunc(ps.Paths, func(p Path) bool { return len(p.Hops) == 1 }) {
 		t.Fatalf("via {2,3}: %v", hops(ps))
@@ -231,15 +231,15 @@ func TestEdgeCost(t *testing.T) {
 	if _, _, known := EdgeCost(in, e); known {
 		t.Fatal("no report is known")
 	}
-	in.Links[e] = [2]LinkMeas{{Up: true, RTTus: 100, At: now}, {Up: true, RTTus: 300, At: now - 1}}
-	if c, ok, _ := EdgeCost(in, e); !ok || c != 300 {
+	in.Links[e] = [2]LinkMeas{{Up: true, RTTus: 1_000, At: now}, {Up: true, RTTus: 3_000, At: now - 1}}
+	if c, ok, _ := EdgeCost(in, e); !ok || c != 3_000 {
 		t.Fatalf("larger side: %d %v", c, ok)
 	}
 	tp.Cover[e] = Cover{BiasUs: 7}
-	if c, ok, _ := EdgeCost(in, e); !ok || c != 307 {
+	if c, ok, _ := EdgeCost(in, e); !ok || c != 3_007 {
 		t.Fatalf("cover bias adds to the measurement: %d %v", c, ok)
 	}
-	in.Links[e] = [2]LinkMeas{{Up: false, At: now}, {Up: true, RTTus: 300, At: now - 1}}
+	in.Links[e] = [2]LinkMeas{{Up: false, At: now}, {Up: true, RTTus: 3_000, At: now - 1}}
 	if _, ok, _ := EdgeCost(in, e); ok {
 		t.Fatal("the fresher side is down; a bias does not lift it")
 	}
@@ -290,25 +290,32 @@ func TestDeterministic(t *testing.T) {
 func TestHysteresis(t *testing.T) {
 	tp := topo(3, Demand{Src: 1, Dst: 3})
 	lt := LinkTable{}
-	up(lt, 1, 3, 1000)
-	up(lt, 1, 2, 500)
-	up(lt, 2, 3, 600)
+	up(lt, 1, 3, 10_000)
+	up(lt, 1, 2, 5_000)
+	up(lt, 2, 3, 6_000)
 	pt, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
 	if !slices.Equal(set(t, pt, 1, 3).Paths[0].Hops, []NodeID{3}) {
 		t.Fatalf("%v", hops(set(t, pt, 1, 3)))
 	}
-	up(lt, 1, 3, 1050) // 5 %
 	ch := map[Edge]struct{}{MakeEdge(1, 3): {}}
+	up(lt, 1, 3, 10_900) // jitter within the 10 ms bucket
+	// The raw round trip is republished; the costs and order stay.
+	if same, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now, Changed: ch}, pt, false); !slices.EqualFunc(set(t, same, 1, 3).Paths, set(t, pt, 1, 3).Paths, func(a, b Path) bool {
+		return slices.Equal(a.Hops, b.Hops) && a.CostUs == b.CostUs && a.BulkCostUs == b.BulkCostUs && a.RtCostUs == b.RtCostUs
+	}) {
+		t.Fatalf("in-bucket jitter moved: %v", hops(set(t, same, 1, 3)))
+	}
+	up(lt, 1, 3, 11_000) // 10 %
 	pt2, dirty := Compute(Inputs{Topo: tp, Links: lt, Now: now, Changed: ch}, pt, false)
 	if pt2.Gen == pt.Gen || len(dirty) == 0 {
-		t.Fatalf("5 %% jitter: gen %d→%d dirty %v", pt.Gen, pt2.Gen, dirty)
+		t.Fatalf("10 %% change: gen %d→%d dirty %v", pt.Gen, pt2.Gen, dirty)
 	}
-	up(lt, 1, 3, 1250) // relay 1100 is 12 % cheaper: kept, nothing pending
+	up(lt, 1, 3, 12_000) // relay 11 ms is 8 % cheaper: kept, nothing pending
 	pt3, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now, Changed: ch}, pt2, false)
 	if ps := set(t, pt3, 1, 3); !slices.Equal(ps.Paths[0].Hops, []NodeID{3}) || len(pt3.pending) != 0 {
 		t.Fatalf("within 20 %%: %v %v", hops(ps), ps.Why)
 	}
-	up(lt, 1, 3, 1500) // relay 1100 is 27 % cheaper: pending for 3 periods
+	up(lt, 1, 3, 15_000) // relay 11 ms is 27 % cheaper: pending for 3 periods
 	hold := int64(tp.Switch.Hold) * tp.ProbeIntervalMS
 	pt4, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now, Changed: ch}, pt3, false)
 	if ps := set(t, pt4, 1, 3); !slices.Equal(ps.Paths[0].Hops, []NodeID{3}) || pt4.Recheck != now+hold {
@@ -319,12 +326,12 @@ func TestHysteresis(t *testing.T) {
 		t.Fatalf("before the hold: %v", hops(ps))
 	}
 	// the relay stops being cheaper inside the hold: the wait restarts
-	up(lt, 1, 3, 1100)
+	up(lt, 1, 3, 11_000)
 	pt6, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now + hold - 1, Changed: ch}, pt5, false)
 	if len(pt6.pending) != 0 {
 		t.Fatalf("pending kept: %v", pt6.pending)
 	}
-	up(lt, 1, 3, 1500)
+	up(lt, 1, 3, 15_000)
 	pt7, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now + hold, Changed: ch}, pt6, false)
 	if ps := set(t, pt7, 1, 3); !slices.Equal(ps.Paths[0].Hops, []NodeID{3}) {
 		t.Fatalf("restarted wait switched early: %v", hops(ps))

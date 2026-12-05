@@ -13,8 +13,8 @@ func TestRecoveryRTT(t *testing.T) {
 		rtt  uint32
 		back bool
 	}{
-		{"inclusive 20 percent", 240_000, true},
-		{"below required gain", 241_000, false},
+		{"inclusive 20 percent", 256_000, true},
+		{"below required gain", 288_000, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRecoveryFixture(t)
@@ -26,8 +26,8 @@ func TestRecoveryRTT(t *testing.T) {
 			// and enough remembered loss to exclude it from cost search.
 			f.now += f.topo.ProbeIntervalMS
 			f.put(1, 3, true, f.now-f.topo.ProbeIntervalMS, tc.rtt, pathcost.LossDown)
-			f.put(1, 2, true, f.now, 150_000, 0)
-			f.put(2, 3, true, f.now, 150_000, 0)
+			f.put(1, 2, true, f.now, 160_000, 0)
+			f.put(2, 3, true, f.now, 160_000, 0)
 			f.run(false, []NodeID{2, 3})
 			for i := range 3 {
 				f.round(tc.rtt)
@@ -65,12 +65,12 @@ func TestRecoveryRestartsAfterInvalidRound(t *testing.T) {
 			f.fail(f.now+1, 1, 3)
 			f.run(false, []NodeID{2, 3})
 			for range 2 {
-				f.round(240_000)
+				f.round(256_000)
 				f.run(false, []NodeID{2, 3})
 			}
 			switch interruption {
 			case "insufficient gain":
-				f.round(241_000)
+				f.round(288_000)
 			case "miss":
 				f.round(0)
 			case "stale":
@@ -81,10 +81,10 @@ func TestRecoveryRestartsAfterInvalidRound(t *testing.T) {
 			}
 			f.run(false, []NodeID{2, 3})
 			for range 2 {
-				f.round(240_000)
+				f.round(256_000)
 				f.run(false, []NodeID{2, 3})
 			}
-			f.round(240_000)
+			f.round(256_000)
 			f.run(false, []NodeID{3})
 		})
 	}
@@ -95,14 +95,14 @@ func TestRecoveryRequiresAllHopsAndRespectsAvailability(t *testing.T) {
 	f.run(true, []NodeID{3})
 	f.fail(f.now+1, 1, 3)
 	f.run(false, []NodeID{2, 3})
-	f.round(240_000)
+	f.round(256_000)
 	f.run(false, []NodeID{2, 3})
 
 	// A fresh original path and one fresh relay hop cannot make a round.
 	for range 3 {
 		f.now += f.topo.ProbeIntervalMS / 2
-		f.put(1, 3, true, f.now, 240_000, pathcost.LossDown)
-		f.put(1, 2, true, f.now, 150_000, 0)
+		f.put(1, 3, true, f.now, 256_000, pathcost.LossDown)
+		f.put(1, 2, true, f.now, 160_000, 0)
 		f.run(false, []NodeID{2, 3})
 	}
 
@@ -117,7 +117,7 @@ func TestRecoveryDropsForbiddenPath(t *testing.T) {
 	f.fail(f.now+1, 1, 3)
 	f.run(false, []NodeID{2, 3})
 	f.topo.Cover[MakeEdge(1, 3)] = Cover{Mode: LinkForbid}
-	f.round(240_000)
+	f.round(256_000)
 	ps := f.run(true, []NodeID{2, 3})
 	if len(f.table.pending) != 0 || len(ps.Paths) != 1 {
 		t.Fatalf("forbidden path retained: %v, pending=%v", hops(ps), f.table.pending)
@@ -135,9 +135,9 @@ type recoveryFixture struct {
 func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	t.Helper()
 	f := &recoveryFixture{t: t, topo: topo(3, Demand{Src: 1, Dst: 3}), links: LinkTable{}, now: now}
-	f.put(1, 3, true, now, 240_000, 0)
-	f.put(1, 2, true, now, 150_000, 0)
-	f.put(2, 3, true, now, 150_000, 0)
+	f.put(1, 3, true, now, 256_000, 0)
+	f.put(1, 2, true, now, 160_000, 0)
+	f.put(2, 3, true, now, 160_000, 0)
 	return f
 }
 
@@ -156,8 +156,8 @@ func (f *recoveryFixture) fail(at int64, a, b NodeID) {
 func (f *recoveryFixture) round(rtt uint32) {
 	f.now += f.topo.ProbeIntervalMS
 	f.put(1, 3, true, f.now, rtt, pathcost.LossDown)
-	f.put(1, 2, true, f.now, 150_000, 0)
-	f.put(2, 3, true, f.now, 150_000, 0)
+	f.put(1, 2, true, f.now, 160_000, 0)
+	f.put(2, 3, true, f.now, 160_000, 0)
 }
 
 func (f *recoveryFixture) refresh() {

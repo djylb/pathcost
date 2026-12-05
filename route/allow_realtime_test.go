@@ -46,8 +46,8 @@ func Test6Realtime(t *testing.T) {
 	tp.Candidates = 3
 	lt2 := LinkTable{}
 	meas(lt2, 1, 3, LinkMeas{RTTus: 3_000, LossPPM: 30_000, Carrier: "tls", NoDatagram: true})
-	meas(lt2, 1, 2, LinkMeas{RTTus: 2_500, Carrier: "quic"})
-	meas(lt2, 2, 3, LinkMeas{RTTus: 2_500, LossPPM: 30_000, Carrier: "quic"})
+	meas(lt2, 1, 2, LinkMeas{RTTus: 2_000, Carrier: "quic"})
+	meas(lt2, 2, 3, LinkMeas{RTTus: 3_000, LossPPM: 30_000, Carrier: "quic"})
 	pt, _ = Compute(Inputs{Topo: tp, Links: lt2, Now: now}, nil, true)
 	ps = set(t, pt, 1, 3)
 	if !slices.ContainsFunc(ps.Paths, func(p Path) bool { return slices.Equal(p.Hops, []NodeID{2, 3}) && p.RtCostUs < ps.Paths[0].RtCostUs }) {

@@ -80,15 +80,15 @@ func TestCandidateClassWinners(t *testing.T) {
 	// The direct path wins for interactive flows, relay 5 for realtime,
 	// and relay 4 for bulk. Relays 2 and 3 rank ahead of both class
 	// winners by interactive cost.
-	lossy := LinkMeas{RTTus: 1_000, LossPPM: 20_000, NoDatagram: true}
+	lossy := LinkMeas{RTTus: 10_000, LossPPM: 20_000, NoDatagram: true}
 	meas(lt, 1, 6, lossy)
 	meas(lt, 1, 2, lossy)
-	up(lt, 2, 6, 100)
+	up(lt, 2, 6, 1_000)
 	meas(lt, 1, 3, lossy)
-	up(lt, 3, 6, 200)
-	up(lt, 1, 4, 2_500)
-	up(lt, 4, 6, 2_500)
-	wide := LinkMeas{RTTus: 1_600, RateOutBps: 100e6}
+	up(lt, 3, 6, 2_000)
+	up(lt, 1, 4, 24_000)
+	up(lt, 4, 6, 24_000)
+	wide := LinkMeas{RTTus: 16_000, RateOutBps: 100e6}
 	meas(lt, 1, 5, wide)
 	meas(lt, 5, 6, wide)
 
@@ -190,8 +190,8 @@ func TestFeeAvoided(t *testing.T) {
 	lt := LinkTable{}
 	meas(lt, 1, 2, LinkMeas{RTTus: 1_000})
 	meas(lt, 2, 3, LinkMeas{RTTus: 1_000})
-	meas(lt, 1, 4, LinkMeas{RTTus: 1_800})
-	meas(lt, 4, 3, LinkMeas{RTTus: 1_800})
+	meas(lt, 1, 4, LinkMeas{RTTus: 2_000})
+	meas(lt, 4, 3, LinkMeas{RTTus: 2_000})
 	pt, _ := Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
 	ps := set(t, pt, 1, 3)
 	best := slices.MinFunc(ps.Paths, func(a, b Path) int { return cmp.Compare(a.BulkCostUs, b.BulkCostUs) })
@@ -206,7 +206,7 @@ func TestFeeAvoided(t *testing.T) {
 	// spent quota: a 10× slower path wins; alone it is still used
 	n2.Fees = map[string]UplinkFee{"": {In: pathcost.Fee{Exhausted: true}, Out: pathcost.Fee{Exhausted: true}}}
 	tp.Nodes[2] = n2
-	meas(lt, 1, 4, LinkMeas{RTTus: 18_000})
+	meas(lt, 1, 4, LinkMeas{RTTus: 20_000})
 	pt, _ = Compute(Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
 	if ps := set(t, pt, 1, 3); !slices.Equal(ps.Paths[0].Hops, []NodeID{4, 3}) {
 		t.Fatalf("exhausted first: %v", hops(ps))

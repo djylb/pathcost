@@ -7,7 +7,9 @@ networks, in pure Go (standard library only).
   class (interactive, bulk, realtime), in microseconds:
   `quality + congestion + λ × marginal fee + exhaustion + bias`.
   Quality is the time to deliver a reference transfer (RTTs plus the
-  Mathis-bounded throughput of the narrowest link), congestion the
+  Mathis-bounded throughput of the narrowest link, each RTT read through
+  `QuantizeRTT` buckets: 1 ms below 16 ms, then eight per doubling, capped
+  at 60 s), congestion the
   measured queueing delay, the fee a per-GiB unit price weighed by λ, and
   quota scarcity rises smoothly as a quota runs ahead of its period.
   `Hysteresis` decides when a cheaper alternative replaces a choice;
