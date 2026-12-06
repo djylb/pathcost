@@ -99,7 +99,7 @@ func TestReplay(t *testing.T) {
 
 type failedWriter struct{}
 
-func (failedWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func (failedWriter) Write(_ []byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestFinalFlushAndInvalidInputs(t *testing.T) {
 	t.Parallel()
 
