@@ -38,6 +38,15 @@ Effective changes in either direction rebuild candidates. Pass full after a
 structural change. Snapshots and all borrowed slices are read-only. To extend a
 path, concatenate its Links with the next segment and call pathcost.Path.
 Self demands and self loops yield no route.
+
+Use `Demand.Pin` to require an ordered sequence of adjacent nodes. An
+endpoint in that sequence trims the part outside the trip. The first
+candidate follows the pin whenever possible, including before the first
+measurement. `PathSet.Pinned` identifies that candidate and `PreferFirst`
+keeps it first for all classes. Set `PinStrict` to forbid alternatives.
+An unavailable strict pin returns an empty set with diagnostic `pin_down`.
+Otherwise ordinary candidates within `Allow` fill the remaining slots.
+
 For recovery from an outage, pass comparable per-link round trips with
 `LinkMeas.ProbeRTTus` and `LinkMeas.ProbeAt` and recompute when they
 change. For example, a successful probe can be reported with

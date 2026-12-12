@@ -20,11 +20,11 @@ type pathPrefix struct {
 // smaller node id sequence. Middle hops must be transit nodes; the path
 // must cross via (empty: no constraint; the source or destination in via
 // satisfies it). nil when there is none.
-func (g *graph) shortest(src, dst NodeID, via []NodeID, used map[Edge]struct{}, selected *pathPrefix, allClasses bool) [3]*Path {
+func (g *graph) shortest(src, dst NodeID, via, pin []NodeID, used map[Edge]struct{}, selected *pathPrefix, allClasses bool) [3]*Path {
 	if src == dst {
 		return [3]*Path{}
 	}
-	search := pathSearch{graph: g, src: src, dst: dst, via: via, used: used, allClasses: allClasses}
+	search := pathSearch{graph: g, src: src, dst: dst, via: via, pin: pin, used: used, allClasses: allClasses}
 	search.visit(src, nil, len(via) == 0, 0, selected)
 	if p := search.winners[pathcost.Interactive]; !allClasses && p != nil {
 		p.priceOtherClasses()
@@ -36,6 +36,7 @@ type pathSearch struct {
 	graph      *graph
 	src, dst   NodeID
 	via        []NodeID
+	pin        []NodeID // len(hops) indexes the next required node
 	used       map[Edge]struct{}
 	winners    [3]*Path
 	costs      [3]uint64
@@ -51,7 +52,7 @@ func (s *pathSearch) visit(node NodeID, hops []NodeID, hit bool, shared int, pre
 		}
 		return
 	}
-	for _, next := range s.graph.nextHops(node, s.dst, len(hops)) {
+	for _, next := range s.nextHops(node, len(hops)) {
 		if !s.graph.canVisit(next, s.src, s.dst, hops) {
 			continue
 		}
@@ -100,9 +101,20 @@ func (g *graph) canVisit(next, src, dst NodeID, hops []NodeID) bool {
 	return next != src && !slices.Contains(hops, next) && (next == dst || g.transit(next))
 }
 
-func (g *graph) nextHops(node, dst NodeID, hops int) []NodeID {
+func (s *pathSearch) nextHops(node NodeID, hops int) []NodeID {
+	g, dst := s.graph, s.dst
 	limit := g.in.Topo.MaxHops
 	if hops >= limit {
+		return nil
+	}
+	if s.pin != nil {
+		next := dst
+		if hops < len(s.pin) {
+			next = s.pin[hops]
+		}
+		if g.pinUsable(node, next) {
+			return []NodeID{next}
+		}
 		return nil
 	}
 	if hops+1 == limit {
@@ -142,9 +154,13 @@ func (p *Path) priceOtherClasses() {
 
 // cands reserves the class winners before filling the remaining slots
 // with alternatives that share as few edges as possible with those picked.
-func (g *graph) cands(src, dst NodeID, via []NodeID, pinned *Path, winners [3]*Path) ([]Path, []string) {
+func (g *graph) cands(d Demand, via []NodeID, pinned *Path, winners [3]*Path, explicit bool) ([]Path, []string) {
+	src, dst := d.Src, d.Dst
 	limit := g.in.Topo.Candidates
-	out, why, fill := reserveWinners(limit, pinned, winners)
+	if explicit && d.PinStrict {
+		limit = 1
+	}
+	out, why, fill := reserveWinners(limit, pinned, winners, explicit)
 	if !fill {
 		return out, why
 	}
@@ -155,7 +171,7 @@ func (g *graph) cands(src, dst NodeID, via []NodeID, pinned *Path, winners [3]*P
 		selected.record(src, p.Hops, used)
 	}
 	for len(out) < limit {
-		p := g.shortest(src, dst, via, used, selected, false)[pathcost.Interactive]
+		p := g.shortest(src, dst, via, nil, used, selected, false)[pathcost.Interactive]
 		if p == nil {
 			break
 		}
@@ -166,7 +182,7 @@ func (g *graph) cands(src, dst NodeID, via []NodeID, pinned *Path, winners [3]*P
 	return out, why
 }
 
-func reserveWinners(limit int, pinned *Path, winners [3]*Path) ([]Path, []string, bool) {
+func reserveWinners(limit int, pinned *Path, winners [3]*Path, explicit bool) ([]Path, []string, bool) {
 	var out []Path
 	var why []string
 	if pinned != nil {
@@ -174,7 +190,11 @@ func reserveWinners(limit int, pinned *Path, winners [3]*Path) ([]Path, []string
 			pinned.priceOtherClasses()
 		}
 		out = append(out, *pinned)
-		why = append(why, "kept: switch threshold or hold pending")
+		if explicit {
+			why = append(why, "pinned")
+		} else {
+			why = append(why, "kept: switch threshold or hold pending")
+		}
 		if limit == 1 {
 			return out, why, false
 		}
@@ -187,7 +207,7 @@ func reserveWinners(limit int, pinned *Path, winners [3]*Path) ([]Path, []string
 		{pathcost.Realtime, "realtime: cheapest for datagram flows"},
 		{pathcost.Bulk, "bulk: cheapest for bulk flows"},
 	} {
-		if pinned != nil && x.cls == pathcost.Interactive {
+		if pinned != nil && !explicit && x.cls == pathcost.Interactive {
 			continue
 		}
 		p := winners[x.cls]
@@ -252,9 +272,13 @@ func Compute(in Inputs, prev *PathTable, full bool) (*PathTable, map[NodeID]stru
 	in.Now = max(in.Now, 0)
 	g := buildGraph(in)
 	changed := g.changedEdges(prev, full)
-	out := &PathTable{BySrc: map[NodeID][]PathSet{}, used: g.edges, pending: map[string]pendingSwitch{}}
+	out := &PathTable{offline: maps.Clone(in.Offline), BySrc: map[NodeID][]PathSet{}, used: g.edges, pending: map[string]pendingSwitch{}}
+	presenceChanged := prev != nil && !maps.Equal(prev.offline, in.Offline)
 	for _, d := range in.Topo.Demand {
-		g.computeDemand(d, prev, out, full || prev == nil, changed)
+		if d.Src == d.Dst {
+			continue
+		}
+		g.computeDemand(d, prev, out, full || prev == nil || presenceChanged && len(d.Pin) > 0, changed)
 	}
 	var bad map[Edge]int64
 	if prev != nil {
@@ -285,13 +309,21 @@ func (g *graph) changedEdges(prev *PathTable, full bool) map[Edge]struct{} {
 	return changed
 }
 
+func (g *graph) constrain(d Demand) {
+	g.allow = d.Allow
+	g.offline = nil
+	if len(d.Pin) > 0 {
+		g.offline = g.in.Offline
+	}
+}
+
 func (g *graph) computeDemand(d Demand, prev, out *PathTable, full bool, changed map[Edge]struct{}) {
 	in := g.in
 	old, _ := prev.SetOf(d)
 	key := d.key()
 	p, waiting := prev.pendingFor(key)
 	recovering := p.recovery != nil
-	g.allow = d.Allow
+	g.constrain(d)
 	rebuild := full || g.demandChanged(d, p, waiting, changed)
 	if !rebuild && !recovering {
 		out.addPathSet(d.Src, old)
@@ -301,6 +333,33 @@ func (g *graph) computeDemand(d Demand, prev, out *PathTable, full bool, changed
 		return
 	}
 	via, allowed := g.viaOK(d.Src, d.Dst, d.Via)
+	if len(d.Pin) > 0 {
+		// An explicit choice takes precedence over hysteresis and recovery.
+		// When it fails, recovery applies only among ordinary alternatives.
+		span, ok := d.pinSpan()
+		var first *Path
+		if ok && allowed && g.activeAllowed(d.Src) && g.activeAllowed(d.Dst) {
+			first = g.shortest(d.Src, d.Dst, via, span, nil, nil, false)[pathcost.Interactive]
+		}
+		if first != nil || d.PinStrict {
+			var winners [3]*Path
+			if !d.PinStrict && in.Topo.Candidates > 1 {
+				winners = g.winners(d, nil)
+			}
+			ps := d.set().Clone()
+			ps.Paths, ps.Why = g.cands(d, nil, first, winners, true)
+			ps.Pinned, ps.PreferFirst = first != nil, first != nil
+			if first == nil {
+				ps.Why = []string{"pin_down"}
+			}
+			out.addPathSet(d.Src, ps)
+			return
+		}
+		if old.Pinned {
+			old = PathSet{}
+		}
+		via, allowed = nil, true
+	}
 	if !allowed || !g.allowed(d.Src) || !g.allowed(d.Dst) {
 		return
 	}
@@ -315,7 +374,7 @@ func (g *graph) demandChanged(d Demand, p pendingSwitch, waiting bool, changed m
 }
 
 func (t *PathTable) addPathSet(src NodeID, ps PathSet) {
-	if len(ps.Paths) > 0 {
+	if len(ps.Paths) > 0 || len(ps.Pin) > 0 {
 		t.BySrc[src] = append(t.BySrc[src], ps)
 	}
 }
@@ -419,17 +478,19 @@ func (t *PathTable) recheck(p pendingSwitch, hold int64) {
 
 // Equal compares published paths, constraints and selection policy. Why is diagnostic.
 func (s PathSet) Equal(other PathSet) bool {
-	return cmpSet(s, other) == 0 && s.PreferFirst == other.PreferFirst && slices.EqualFunc(s.Paths, other.Paths, func(x, y Path) bool {
+	return cmpSet(s, other) == 0 && s.Pinned == other.Pinned && s.PreferFirst == other.PreferFirst && slices.EqualFunc(s.Paths, other.Paths, func(x, y Path) bool {
 		return slices.Equal(x.Links, y.Links) && x.CostUs == y.CostUs && x.BulkCostUs == y.BulkCostUs && x.RtCostUs == y.RtCostUs && slices.Equal(x.Hops, y.Hops)
 	})
 }
 
 func (g *graph) winners(d Demand, via []NodeID) [3]*Path {
-	return g.shortest(d.Src, d.Dst, via, nil, nil, g.in.Topo.Candidates > 1)
+	return g.shortest(d.Src, d.Dst, via, nil, nil, nil, g.in.Topo.Candidates > 1)
 }
 func (g *graph) candidates(d Demand, via []NodeID, pinned *Path, winners [3]*Path) PathSet {
-	paths, why := g.cands(d.Src, d.Dst, via, pinned, winners)
-	return PathSet{Dst: d.Dst, Via: slices.Clone(d.Via), Allow: slices.Clone(d.Allow), Paths: paths, Why: why}
+	paths, why := g.cands(d, via, pinned, winners, false)
+	ps := d.set().Clone()
+	ps.Paths, ps.Why = paths, why
+	return ps
 }
 
 // Reuse the search result when the retained path also won a class.
@@ -451,7 +512,7 @@ func (g *graph) pathSet(d Demand, via []NodeID, old PathSet, p pendingSwitch) (P
 		return build(nil), pendingSwitch{}
 	}
 	current := old.Paths[0].Hops
-	if !g.pathAllowed(d.Src, current, via) || !g.pathUp(d.Src, current, old.PreferFirst) {
+	if !g.pathAllowed(d, current, via) || !g.pathUp(d.Src, current, old.PreferFirst) {
 		return build(nil), pendingSwitch{}
 	}
 	if best == nil {
@@ -509,7 +570,7 @@ func (g *graph) probe(prevBad map[Edge]int64, paths *PathTable) (map[NodeID][]No
 	for _, d := range t.Demand {
 		g.planDemand(d, plan)
 	}
-	g.allow = nil
+	g.constrain(Demand{})
 	for e, c := range t.Cover {
 		if c.Mode == LinkMust {
 			plan(e.A, e.B)
@@ -520,9 +581,22 @@ func (g *graph) probe(prevBad map[Edge]int64, paths *PathTable) (map[NodeID][]No
 }
 
 func (g *graph) planDemand(d Demand, plan func(NodeID, NodeID)) {
-	g.allow = d.Allow
+	g.constrain(d)
 	if !g.activeAllowed(d.Src) || !g.activeAllowed(d.Dst) || d.Src == d.Dst {
 		return
+	}
+	if len(d.Pin) > 0 {
+		if span, valid := d.pinSpan(); valid {
+			prev := d.Src
+			for _, n := range span {
+				plan(prev, n)
+				prev = n
+			}
+			plan(prev, d.Dst)
+		}
+		if d.PinStrict {
+			return
+		}
 	}
 	vs, ok := g.viaOK(d.Src, d.Dst, d.Via)
 	if !ok {
@@ -634,7 +708,7 @@ func addRecoveryProbes(demands []Demand, paths *PathTable, add func(NodeID, Node
 			}
 		}
 		addPath(p.hops)
-		if ps, ok := paths.SetOf(d); ok {
+		if ps, ok := paths.SetOf(d); ok && len(ps.Paths) > 0 {
 			addPath(ps.Paths[0].Hops)
 		}
 	}

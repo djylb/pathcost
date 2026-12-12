@@ -144,6 +144,27 @@ type Demand struct {
 	// the source and destination included, is one of them; nil is no
 	// limit.
 	Allow []NodeID
+	// Pin fixes the exact sequence of relays. Endpoints in Pin trim
+	// the sequence. PinStrict disables ordinary alternatives.
+	Pin       []NodeID
+	PinStrict bool
+}
+
+// pinSpan returns the required intermediate nodes. A non-nil empty
+// span requires a direct edge. A destination behind the source is invalid.
+func (d Demand) pinSpan() ([]NodeID, bool) {
+	if len(d.Pin) == 0 {
+		return nil, true
+	}
+	start := slices.Index(d.Pin, d.Src) + 1
+	end := slices.Index(d.Pin, d.Dst)
+	if end < 0 {
+		end = len(d.Pin)
+	}
+	if start > end {
+		return nil, false
+	}
+	return d.Pin[start:end], true
 }
 
 // key identifies a demand in the table's pending switches.
@@ -157,6 +178,12 @@ func (d Demand) key() string {
 	}
 	if d.Allow != nil {
 		appendNodeKey(&b, 'a', d.Allow)
+	}
+	if len(d.Pin) > 0 {
+		appendNodeKey(&b, 'p', d.Pin)
+		if d.PinStrict {
+			b.WriteByte('s')
+		}
 	}
 	return b.String()
 }
@@ -177,7 +204,7 @@ func appendNodeKey(b *strings.Builder, prefix byte, nodes []NodeID) {
 type Topo struct {
 	Nodes  map[NodeID]Node
 	Cover  map[Edge]Cover
-	Demand []Demand // sorted by (Src, Dst, Via, Allow), unique (SortDemand)
+	Demand []Demand // sorted by (Src, Dst, Via, Allow, Pin, PinStrict), unique (SortDemand)
 	// MaxHops bounds the edges of a path. Candidates caps the paths per
 	// demand. Fresh selection reserves distinct best paths in interactive,
 	// realtime, bulk order before adding edge-diverse alternatives.
@@ -280,9 +307,12 @@ func SortDemand(ds []Demand) []Demand {
 
 // Inputs are one computation's inputs.
 type Inputs struct {
-	Topo  *Topo
-	Links LinkTable
-	Now   int64 // nonnegative monotonic milliseconds; negative values use zero
+	// Offline marks nodes known to be offline even before a pinned
+	// segment has a measurement. Nil means no additional information.
+	Offline map[NodeID]bool
+	Topo    *Topo
+	Links   LinkTable
+	Now     int64 // nonnegative monotonic milliseconds; negative values use zero
 	// Changed optionally marks edges for reconsideration. Compute detects effective link changes itself.
 	Changed map[Edge]struct{}
 }
@@ -299,14 +329,19 @@ type Path struct {
 
 // PathSet is the candidates of one demand in pick order.
 type PathSet struct {
-	Dst   NodeID
-	Via   []NodeID
-	Allow []NodeID
-	Paths []Path
-	// PreferFirst applies the first path to all flow classes after a
+	Dst       NodeID
+	Via       []NodeID
+	Allow     []NodeID
+	Pin       []NodeID
+	PinStrict bool
+	// Pinned reports that the first candidate follows Pin.
+	Pinned bool
+	Paths  []Path
+	// PreferFirst applies the first path to all flow classes for a pin or after a
 	// failure, until an ordinary cost-based switch replaces it.
 	PreferFirst bool
 	// Why gives one human-readable diagnostic per path in the same order.
+	// An unavailable strict pin has no paths and Why ["pin_down"].
 	// The text is unstable and must not be parsed.
 	Why []string
 }
@@ -314,8 +349,9 @@ type PathSet struct {
 // PathTable is a read-only snapshot of path sets by source, the peers
 // each source probes, and the state carried into the next computation.
 type PathTable struct {
-	BySrc map[NodeID][]PathSet
-	Probe map[NodeID][]NodeID
+	offline map[NodeID]bool
+	BySrc   map[NodeID][]PathSet
+	Probe   map[NodeID][]NodeID
 	// Gen grows when Compute marks at least one source as changed.
 	Gen uint64
 	// Recheck is the earliest time (ms) a pending switch is due; 0: none.
@@ -345,6 +381,7 @@ type EdgeState struct {
 	Directions [2]pathcost.Link // from A, from B
 	Cost       uint64
 	Usable     bool
+	down       bool // known down and unknown differ for a pinned edge
 	Available  bool // the latest fresh report says Up
 }
 
@@ -378,7 +415,9 @@ func (t *PathTable) SetOf(d Demand) (PathSet, bool) {
 	return ss[i], true
 }
 
-func (d Demand) set() PathSet { return PathSet{Dst: d.Dst, Via: d.Via, Allow: d.Allow} }
+func (d Demand) set() PathSet {
+	return PathSet{Dst: d.Dst, Via: d.Via, Allow: d.Allow, Pin: d.Pin, PinStrict: len(d.Pin) > 0 && d.PinStrict}
+}
 func cmpSet(a, b PathSet) int {
 	if c := cmp.Compare(a.Dst, b.Dst); c != 0 {
 		return c
@@ -392,7 +431,19 @@ func cmpSet(a, b PathSet) int {
 	if b.Allow == nil && a.Allow != nil {
 		return 1
 	}
-	return slices.Compare(a.Allow, b.Allow)
+	if c := slices.Compare(a.Allow, b.Allow); c != 0 {
+		return c
+	}
+	if c := slices.Compare(a.Pin, b.Pin); c != 0 {
+		return c
+	}
+	if a.PinStrict == b.PinStrict {
+		return 0
+	}
+	if a.PinStrict {
+		return 1
+	}
+	return -1
 }
 
 // EdgeCost is the interactive cost and usability of e:
@@ -406,7 +457,7 @@ func EdgeCost(in Inputs, e Edge) (uint64, bool, bool) {
 func (in Inputs) edgeState(e Edge) (EdgeState, bool) {
 	ab, up, lossDown, known := in.link(e.A, e.B)
 	if !up {
-		return EdgeState{}, known
+		return EdgeState{down: known}, known
 	}
 	ba, _, _ := in.Link(e.B, e.A)
 	cost := min(pathcost.Edge(ab, pathcost.Interactive), pathcost.Edge(ba, pathcost.Interactive))
@@ -435,10 +486,7 @@ func (in Inputs) link(from, to NodeID) (pathcost.Link, bool, bool, bool) {
 		return pathcost.Link{}, false, false, true
 	}
 	l, side, fromUp, toUp := in.measurements(in.Links[e], e.Side(from))
-	if side == nil {
-		return l, false, false, false
-	}
-	if !side.Up {
+	if side != nil && !side.Up {
 		l.RateBps = 0
 		return l, false, false, true
 	}
@@ -447,6 +495,9 @@ func (in Inputs) link(from, to NodeID) (pathcost.Link, bool, bool, bool) {
 		l.Fee.Exhausted = true // the pair's quota is spent
 	}
 	l.BiasUs = pathcost.AddBias(t.Cover[e].BiasUs, b.BiasUs)
+	if side == nil {
+		return l, false, false, false
+	}
 	return l, true, side.LossPPM >= pathcost.LossDown, true
 }
 
@@ -489,6 +540,7 @@ type graph struct {
 	edges map[Edge]EdgeState
 
 	// allow is the route.nodes of the demand being computed (nil: none).
+	offline  map[NodeID]bool // applies to pinned demands, including alternatives
 	allow    []NodeID
 	excluded []NodeID // original first path awaiting recovery evidence
 }
@@ -522,20 +574,39 @@ func (g *graph) addEdge(e Edge) {
 
 func (g *graph) usable(e Edge) bool { return g.edges[e].Usable }
 
+// Only pinned segments may precede the first measurement. Keep them
+// out of adj so ordinary candidates never borrow that permission.
+func (g *graph) pinUsable(from, to NodeID) bool {
+	l, up, known := g.in.Link(from, to)
+	return (!known || up) && !l.Fee.Exhausted
+}
+
 // pathLinks are the directed links of the path p from src.
 func (g *graph) pathLinks(src NodeID, p []NodeID) []pathcost.Link {
 	ls := make([]pathcost.Link, 0, len(p))
 	prev := src
 	for _, n := range p {
 		e := MakeEdge(prev, n)
-		ls = append(ls, g.edges[e].Directions[e.Side(prev)])
+		edge := g.edges[e]
+		link := edge.Directions[e.Side(prev)]
+		if !edge.Available {
+			link, _, _ = g.in.Link(prev, n)
+		}
+		ls = append(ls, link)
 		prev = n
 	}
 	return ls
 }
 
 // pathAllowed checks the constraints shared by selection and recovery.
-func (g *graph) pathAllowed(src NodeID, p []NodeID, via []NodeID) bool {
+func (g *graph) pathAllowed(d Demand, p []NodeID, via []NodeID) bool {
+	src := d.Src
+	if len(d.Pin) > 0 && d.PinStrict {
+		span, ok := d.pinSpan()
+		if !ok || len(p) != len(span)+1 || p[len(span)] != d.Dst || !slices.Equal(p[:len(span)], span) {
+			return false
+		}
+	}
 	if len(p) == 0 || len(p) > g.in.Topo.MaxHops || !g.activeAllowed(src) {
 		return false
 	}
@@ -545,7 +616,7 @@ func (g *graph) pathAllowed(src NodeID, p []NodeID, via []NodeID) bool {
 		if !g.pathNodeAllowed(n, i == len(p)-1) {
 			return false
 		}
-		if g.in.Topo.Cover[MakeEdge(prev, n)].Mode == LinkForbid {
+		if g.in.Topo.Cover[MakeEdge(prev, n)].Mode == LinkForbid || len(d.Pin) > 0 && d.PinStrict && !g.pinUsable(prev, n) {
 			return false
 		}
 		hit = hit || slices.Contains(via, n)
@@ -582,6 +653,9 @@ func (g *graph) activeAllowed(n NodeID) bool {
 }
 
 func (g *graph) allowed(n NodeID) bool {
+	if g.offline[n] {
+		return false
+	}
 	if g.allow == nil {
 		return true
 	}
@@ -593,6 +667,7 @@ func (g *graph) allowed(n NodeID) bool {
 func (s PathSet) Clone() PathSet {
 	s.Via = slices.Clone(s.Via)
 	s.Allow = slices.Clone(s.Allow)
+	s.Pin = slices.Clone(s.Pin)
 	s.Why = slices.Clone(s.Why)
 	s.Paths = slices.Clone(s.Paths)
 	for i, p := range s.Paths {

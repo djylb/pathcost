@@ -21,7 +21,7 @@ type recovery struct {
 // recover handles a first path lost to an outage, preserving its identity
 // even when it drops out of the candidate set or no fallback is available.
 func (g *graph) recover(d Demand, via []NodeID, old PathSet, p pendingSwitch, rebuild bool) (PathSet, pendingSwitch, bool) {
-	current, p, usable, recovering := g.startRecovery(d.Src, via, old, p)
+	current, p, usable, recovering := g.startRecovery(d, via, old, p)
 	if !recovering {
 		return PathSet{}, p, false
 	}
@@ -57,19 +57,19 @@ func (g *graph) recover(d Demand, via []NodeID, old PathSet, p pendingSwitch, re
 	return ps, p, true
 }
 
-func (g *graph) startRecovery(src NodeID, via []NodeID, old PathSet, p pendingSwitch) ([]NodeID, pendingSwitch, bool, bool) {
+func (g *graph) startRecovery(d Demand, via []NodeID, old PathSet, p pendingSwitch) ([]NodeID, pendingSwitch, bool, bool) {
 	var current []NodeID
 	if len(old.Paths) > 0 {
 		current = old.Paths[0].Hops
 	}
-	allowed := g.pathAllowed(src, current, via)
-	usable := allowed && g.pathUp(src, current, true)
+	allowed := g.pathAllowed(d, current, via)
+	usable := allowed && g.pathUp(d.Src, current, true)
 	if p.recovery == nil {
 		if usable || !allowed {
 			return current, p, usable, false
 		}
 		p = pendingSwitch{hops: current, since: g.in.Now, recovery: &recovery{}}
-	} else if !g.pathAllowed(src, p.hops, via) {
+	} else if !g.pathAllowed(d, p.hops, via) {
 		return current, pendingSwitch{}, usable, false
 	}
 	return current, p, usable, true
