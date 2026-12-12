@@ -7,7 +7,12 @@ import (
 	"github.com/djylb/pathcost/route"
 )
 
+func isPinDown(why []string) bool {
+	return slices.Equal(why, []string{"pin_down"})
+}
+
 func TestPinSpan(t *testing.T) {
+	t.Parallel()
 	pin := []route.NodeID{4, 2, 3}
 	for _, tc := range []struct {
 		src, dst route.NodeID
@@ -22,36 +27,48 @@ func TestPinSpan(t *testing.T) {
 		tp.MaxHops = 4
 		pt, _ := route.Compute(route.Inputs{Topo: tp, Now: now}, nil, true)
 		ps, ok := pt.SetOf(d)
-		if tc.src == tc.dst {
+		switch {
+		case tc.src == tc.dst:
 			if ok {
 				t.Fatal("self demand")
 			}
-			continue
-		}
-		if tc.hops == nil {
-			if !ok || len(ps.Paths) != 0 || !slices.Equal(ps.Why, []string{"pin_down"}) {
+		case tc.hops == nil:
+			if !ok || len(ps.Paths) != 0 || !isPinDown(ps.Why) {
 				t.Fatalf("reverse %+v", ps)
 			}
-			continue
-		}
-		if !ok || !ps.PreferFirst || !ps.Pinned || len(ps.Paths) != 1 || !slices.Equal(ps.Paths[0].Hops, tc.hops) {
-			t.Fatalf("%d -> %d: %+v", tc.src, tc.dst, ps)
-		}
-		p := ps.Paths[0]
-		if len(p.Links) != len(tc.hops) || p.CostUs == 0 || p.BulkCostUs == 0 || p.RtCostUs == 0 {
-			t.Fatalf("missing costs %+v", p)
-		}
-		prev := tc.src
-		for _, n := range tc.hops {
-			if !slices.Contains(pt.Probe[prev], n) {
-				t.Fatalf("missing %d -> %d: %v", prev, n, pt.Probe)
-			}
-			prev = n
+		default:
+			requirePinSpan(t, pt, ps, ok, tc.src, tc.hops)
 		}
 	}
 }
 
+// requirePinSpan checks a strict pin that holds: one pinned path over hops,
+// priced for every class, with each of its links probed.
+func requirePinSpan(t *testing.T, pt *route.PathTable, ps route.PathSet, ok bool, src route.NodeID, hops []route.NodeID) {
+	t.Helper()
+	if !ok || !ps.PreferFirst || !ps.Pinned || len(ps.Paths) != 1 || !slices.Equal(ps.Paths[0].Hops, hops) {
+		t.Fatalf("%d -> %d: %+v", src, hops[len(hops)-1], ps)
+	}
+	p := ps.Paths[0]
+	if len(p.Links) != len(hops) || p.CostUs == 0 || p.BulkCostUs == 0 || p.RtCostUs == 0 {
+		t.Fatalf("missing costs %+v", p)
+	}
+	requireProbed(t, pt, src, hops)
+}
+
+func requireProbed(t *testing.T, pt *route.PathTable, src route.NodeID, hops []route.NodeID) {
+	t.Helper()
+	prev := src
+	for _, n := range hops {
+		if !slices.Contains(pt.Probe[prev], n) {
+			t.Fatalf("missing %d -> %d: %v", prev, n, pt.Probe)
+		}
+		prev = n
+	}
+}
+
 func TestPinPolicies(t *testing.T) {
+	t.Parallel()
 	strict := route.Demand{Src: 1, Dst: 4, Pin: []route.NodeID{3, 2}, PinStrict: true}
 	fallback := strict
 	fallback.PinStrict = false
@@ -73,18 +90,7 @@ func TestPinPolicies(t *testing.T) {
 	check := func(down bool) {
 		t.Helper()
 		pt, _ = route.Compute(in, pt, false)
-		a, ok := pt.SetOf(strict)
-		b, found := pt.SetOf(fallback)
-		if !ok || !found || len(pt.BySrc[1]) != 4 || a.Pinned == down || b.Pinned == down || len(b.Paths) == 0 || !slices.Equal(b.Paths[len(b.Paths)-1].Hops, []route.NodeID{4}) {
-			t.Fatalf("down=%t %+v", down, pt.BySrc)
-		}
-		if down {
-			if len(a.Paths) != 0 || len(b.Paths) != 1 || !slices.Equal(a.Why, []string{"pin_down"}) {
-				t.Fatalf("unavailable: %+v %+v", a, b)
-			}
-		} else if len(a.Paths) != 1 || len(b.Paths) != 2 || !b.PreferFirst || !slices.Equal(b.Paths[0].Hops, []route.NodeID{3, 2, 4}) {
-			t.Fatalf("available: %+v %+v", a, b)
-		}
+		requirePolicies(t, pt, strict, fallback, down)
 	}
 	check(false)
 	down(links, 3, 2)
@@ -97,34 +103,76 @@ func TestPinPolicies(t *testing.T) {
 	check(false)
 }
 
+// requirePolicies checks the strict and fallback pins of TestPinPolicies
+// while their pinned path is down or up.
+func requirePolicies(t *testing.T, pt *route.PathTable, strict, fallback route.Demand, down bool) {
+	t.Helper()
+	a, ok := pt.SetOf(strict)
+	b, found := pt.SetOf(fallback)
+	if !ok || !found || len(pt.BySrc[1]) != 4 || a.Pinned == down || b.Pinned == down || len(b.Paths) == 0 || !slices.Equal(b.Paths[len(b.Paths)-1].Hops, []route.NodeID{4}) {
+		t.Fatalf("down=%t %+v", down, pt.BySrc)
+	}
+	if down {
+		requirePolicyDown(t, a, b)
+		return
+	}
+	requirePolicyUp(t, a, b)
+}
+
+func requirePolicyDown(t *testing.T, strict, fallback route.PathSet) {
+	t.Helper()
+	if len(strict.Paths) != 0 || len(fallback.Paths) != 1 || !isPinDown(strict.Why) {
+		t.Fatalf("unavailable: %+v %+v", strict, fallback)
+	}
+}
+
+func requirePolicyUp(t *testing.T, strict, fallback route.PathSet) {
+	t.Helper()
+	if len(strict.Paths) != 1 || len(fallback.Paths) != 2 || !fallback.PreferFirst || !slices.Equal(fallback.Paths[0].Hops, []route.NodeID{3, 2, 4}) {
+		t.Fatalf("available: %+v %+v", strict, fallback)
+	}
+}
+
 func TestPinUnavailable(t *testing.T) {
-	for _, tc := range []string{"forbid", "quota", "offline", "no transit", "allow", "max hops", "loss"} {
-		t.Run(tc, func(t *testing.T) {
-			d := route.Demand{Src: 1, Dst: 3, Pin: []route.NodeID{2}, PinStrict: true}
-			if tc == "allow" {
-				d.Allow = []route.NodeID{1, 3}
-			}
+	t.Parallel()
+	e := route.MakeEdge(2, 3)
+	for _, tc := range []struct {
+		name  string
+		allow []route.NodeID
+		setup func(tp *route.Topo, links route.LinkTable)
+	}{
+		{name: "forbid", setup: func(tp *route.Topo, _ route.LinkTable) {
+			tp.Cover[e] = route.Cover{Mode: route.LinkForbid}
+		}},
+		{name: "quota", setup: func(tp *route.Topo, _ route.LinkTable) {
+			tp.Exhausted = map[route.Edge]struct{}{e: {}}
+		}},
+		{name: "offline", setup: func(tp *route.Topo, _ route.LinkTable) {
+			delete(tp.Nodes, 2)
+		}},
+		{name: "no transit", setup: func(tp *route.Topo, _ route.LinkTable) {
+			tp.Nodes[2] = route.Node{ID: 2, Active: true}
+		}},
+		{name: "allow", allow: []route.NodeID{1, 3}},
+		{name: "max hops", setup: func(tp *route.Topo, _ route.LinkTable) {
+			tp.MaxHops = 1
+		}},
+		{name: "loss", setup: func(_ *route.Topo, links route.LinkTable) {
+			meas(links, 2, 3, route.LinkMeas{LossPPM: 500000})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := route.Demand{Src: 1, Dst: 3, Pin: []route.NodeID{2}, PinStrict: true, Allow: tc.allow}
 			tp := topo(3, d)
 			links := route.LinkTable{}
 			up(links, 1, 3, 1)
-			e := route.MakeEdge(2, 3)
-			switch tc {
-			case "forbid":
-				tp.Cover[e] = route.Cover{Mode: route.LinkForbid}
-			case "quota":
-				tp.Exhausted = map[route.Edge]struct{}{e: {}}
-			case "offline":
-				delete(tp.Nodes, 2)
-			case "no transit":
-				tp.Nodes[2] = route.Node{ID: 2, Active: true}
-			case "max hops":
-				tp.MaxHops = 1
-			case "loss":
-				meas(links, 2, 3, route.LinkMeas{LossPPM: 500000})
+			if tc.setup != nil {
+				tc.setup(tp, links)
 			}
 			pt, _ := route.Compute(route.Inputs{Topo: tp, Links: links, Now: now}, nil, true)
 			ps, ok := pt.SetOf(d)
-			if !ok || ps.Pinned || len(ps.Paths) != 0 || !slices.Equal(ps.Why, []string{"pin_down"}) {
+			if !ok || ps.Pinned || len(ps.Paths) != 0 || !isPinDown(ps.Why) {
 				t.Fatalf("got %+v", ps)
 			}
 		})
@@ -133,6 +181,7 @@ func TestPinUnavailable(t *testing.T) {
 
 // The ordinary search used after a failed pin must retain Allow.
 func TestPinFallbackAllow(t *testing.T) {
+	t.Parallel()
 	d := route.Demand{Src: 1, Dst: 5, Pin: []route.NodeID{2}, Allow: []route.NodeID{1, 2, 4, 5}}
 	tp := topo(5, d)
 	links := route.LinkTable{}

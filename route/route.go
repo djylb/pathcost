@@ -329,21 +329,21 @@ type Path struct {
 
 // PathSet is the candidates of one demand in pick order.
 type PathSet struct {
-	Dst       NodeID
-	Via       []NodeID
-	Allow     []NodeID
-	Pin       []NodeID
-	PinStrict bool
-	// Pinned reports that the first candidate follows Pin.
-	Pinned bool
-	Paths  []Path
-	// PreferFirst applies the first path to all flow classes for a pin or after a
-	// failure, until an ordinary cost-based switch replaces it.
-	PreferFirst bool
+	Dst   NodeID
+	Via   []NodeID
+	Allow []NodeID
+	Pin   []NodeID
+	Paths []Path
 	// Why gives one human-readable diagnostic per path in the same order.
 	// An unavailable strict pin has no paths and Why ["pin_down"].
 	// The text is unstable and must not be parsed.
-	Why []string
+	Why       []string
+	PinStrict bool
+	// Pinned reports that the first candidate follows Pin.
+	Pinned bool
+	// PreferFirst applies the first path to all flow classes for a pin or after a
+	// failure, until an ordinary cost-based switch replaces it.
+	PreferFirst bool
 }
 
 // PathTable is a read-only snapshot of path sets by source, the peers
@@ -419,28 +419,31 @@ func (d Demand) set() PathSet {
 	return PathSet{Dst: d.Dst, Via: d.Via, Allow: d.Allow, Pin: d.Pin, PinStrict: len(d.Pin) > 0 && d.PinStrict}
 }
 func cmpSet(a, b PathSet) int {
-	if c := cmp.Compare(a.Dst, b.Dst); c != 0 {
-		return c
-	}
-	if c := slices.Compare(a.Via, b.Via); c != 0 {
-		return c
-	}
-	if a.Allow == nil && b.Allow != nil {
+	return cmp.Or(
+		cmp.Compare(a.Dst, b.Dst),
+		slices.Compare(a.Via, b.Via),
+		cmpAllow(a.Allow, b.Allow),
+		slices.Compare(a.Pin, b.Pin),
+		cmpFalseFirst(a.PinStrict, b.PinStrict),
+	)
+}
+
+// cmpAllow orders an unrestricted (nil) Allow before any restriction.
+func cmpAllow(a, b []NodeID) int {
+	switch {
+	case a == nil && b != nil:
 		return -1
-	}
-	if b.Allow == nil && a.Allow != nil {
+	case b == nil && a != nil:
 		return 1
 	}
-	if c := slices.Compare(a.Allow, b.Allow); c != 0 {
-		return c
-	}
-	if c := slices.Compare(a.Pin, b.Pin); c != 0 {
-		return c
-	}
-	if a.PinStrict == b.PinStrict {
+	return slices.Compare(a, b)
+}
+
+func cmpFalseFirst(a, b bool) int {
+	switch {
+	case a == b:
 		return 0
-	}
-	if a.PinStrict {
+	case a:
 		return 1
 	}
 	return -1
@@ -600,29 +603,43 @@ func (g *graph) pathLinks(src NodeID, p []NodeID) []pathcost.Link {
 
 // pathAllowed checks the constraints shared by selection and recovery.
 func (g *graph) pathAllowed(d Demand, p []NodeID, via []NodeID) bool {
-	src := d.Src
-	if len(d.Pin) > 0 && d.PinStrict {
-		span, ok := d.pinSpan()
-		if !ok || len(p) != len(span)+1 || p[len(span)] != d.Dst || !slices.Equal(p[:len(span)], span) {
-			return false
-		}
-	}
-	if len(p) == 0 || len(p) > g.in.Topo.MaxHops || !g.activeAllowed(src) {
+	strict := len(d.Pin) > 0 && d.PinStrict
+	if strict && !d.followsPin(p) {
 		return false
 	}
-	prev := src
-	hit := len(via) == 0 || slices.Contains(via, src)
+	if len(p) == 0 || len(p) > g.in.Topo.MaxHops || !g.activeAllowed(d.Src) {
+		return false
+	}
+	return g.stepsAllowed(d, p, via, strict)
+}
+
+// stepsAllowed checks each node and link of p and that p visits via.
+func (g *graph) stepsAllowed(d Demand, p, via []NodeID, strictPin bool) bool {
+	prev := d.Src
+	hit := len(via) == 0 || slices.Contains(via, d.Src)
 	for i, n := range p {
-		if !g.pathNodeAllowed(n, i == len(p)-1) {
-			return false
-		}
-		if g.in.Topo.Cover[MakeEdge(prev, n)].Mode == LinkForbid || len(d.Pin) > 0 && d.PinStrict && !g.pinUsable(prev, n) {
+		if !g.pathNodeAllowed(n, i == len(p)-1) || !g.stepAllowed(prev, n, strictPin) {
 			return false
 		}
 		hit = hit || slices.Contains(via, n)
 		prev = n
 	}
 	return hit
+}
+
+// followsPin reports that p is the pinned span followed by the destination.
+func (d Demand) followsPin(p []NodeID) bool {
+	span, ok := d.pinSpan()
+	return ok && len(p) == len(span)+1 && p[len(span)] == d.Dst && slices.Equal(p[:len(span)], span)
+}
+
+// stepAllowed checks the link prev→n against coverage and, for a strict pin,
+// its usability.
+func (g *graph) stepAllowed(prev, n NodeID, strictPin bool) bool {
+	if g.in.Topo.Cover[MakeEdge(prev, n)].Mode == LinkForbid {
+		return false
+	}
+	return !strictPin || g.pinUsable(prev, n)
 }
 
 func (g *graph) pathNodeAllowed(n NodeID, last bool) bool {

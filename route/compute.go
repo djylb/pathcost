@@ -182,32 +182,46 @@ func (g *graph) cands(d Demand, via []NodeID, pinned *Path, winners [3]*Path, ex
 	return out, why
 }
 
-func reserveWinners(limit int, pinned *Path, winners [3]*Path, explicit bool) ([]Path, []string, bool) {
-	var out []Path
-	var why []string
-	if pinned != nil {
-		if pinned.BulkCostUs == 0 {
-			pinned.priceOtherClasses()
-		}
-		out = append(out, *pinned)
-		if explicit {
-			why = append(why, "pinned")
-		} else {
-			why = append(why, "kept: switch threshold or hold pending")
-		}
-		if limit == 1 {
-			return out, why, false
-		}
-	}
-	for _, x := range []struct {
+// winnerClasses is the order in which class winners fill the candidates.
+func winnerClasses() [3]struct {
+	cls pathcost.Class
+	why string
+} {
+	return [...]struct {
 		cls pathcost.Class
 		why string
 	}{
 		{pathcost.Interactive, "shortest"},
 		{pathcost.Realtime, "realtime: cheapest for datagram flows"},
 		{pathcost.Bulk, "bulk: cheapest for bulk flows"},
-	} {
-		if pinned != nil && !explicit && x.cls == pathcost.Interactive {
+	}
+}
+
+// pinnedEntry is the first candidate for a kept or explicitly pinned path.
+func pinnedEntry(pinned *Path, explicit bool) ([]Path, []string) {
+	if pinned.BulkCostUs == 0 {
+		pinned.priceOtherClasses()
+	}
+	why := "kept: switch threshold or hold pending"
+	if explicit {
+		why = "pinned"
+	}
+	return []Path{*pinned}, []string{why}
+}
+
+func reserveWinners(limit int, pinned *Path, winners [3]*Path, explicit bool) ([]Path, []string, bool) {
+	var out []Path
+	var why []string
+	skipInteractive := false
+	if pinned != nil {
+		out, why = pinnedEntry(pinned, explicit)
+		if limit == 1 {
+			return out, why, false
+		}
+		skipInteractive = !explicit
+	}
+	for _, x := range winnerClasses() {
+		if skipInteractive && x.cls == pathcost.Interactive {
 			continue
 		}
 		p := winners[x.cls]
@@ -334,25 +348,7 @@ func (g *graph) computeDemand(d Demand, prev, out *PathTable, full bool, changed
 	}
 	via, allowed := g.viaOK(d.Src, d.Dst, d.Via)
 	if len(d.Pin) > 0 {
-		// An explicit choice takes precedence over hysteresis and recovery.
-		// When it fails, recovery applies only among ordinary alternatives.
-		span, ok := d.pinSpan()
-		var first *Path
-		if ok && allowed && g.activeAllowed(d.Src) && g.activeAllowed(d.Dst) {
-			first = g.shortest(d.Src, d.Dst, via, span, nil, nil, false)[pathcost.Interactive]
-		}
-		if first != nil || d.PinStrict {
-			var winners [3]*Path
-			if !d.PinStrict && in.Topo.Candidates > 1 {
-				winners = g.winners(d, nil)
-			}
-			ps := d.set().Clone()
-			ps.Paths, ps.Why = g.cands(d, nil, first, winners, true)
-			ps.Pinned, ps.PreferFirst = first != nil, first != nil
-			if first == nil {
-				ps.Why = []string{"pin_down"}
-			}
-			out.addPathSet(d.Src, ps)
+		if g.computePinned(d, via, allowed, out) {
 			return
 		}
 		if old.Pinned {
@@ -360,11 +356,49 @@ func (g *graph) computeDemand(d Demand, prev, out *PathTable, full bool, changed
 		}
 		via, allowed = nil, true
 	}
-	if !allowed || !g.allowed(d.Src) || !g.allowed(d.Dst) {
+	if !g.demandAllowed(d, allowed) {
 		return
 	}
 	ps := g.updateDemand(d, via, old, p, out, key, rebuild)
 	out.addPathSet(d.Src, ps)
+}
+
+// demandAllowed reports that the demand may have paths at all: its via
+// nodes can transit and both ends are permitted.
+func (g *graph) demandAllowed(d Demand, viaAllowed bool) bool {
+	return viaAllowed && g.allowed(d.Src) && g.allowed(d.Dst)
+}
+
+// pinFirst is the path following d's pin, or nil when the pin is unavailable.
+func (g *graph) pinFirst(d Demand, via []NodeID, viaAllowed bool) *Path {
+	span, ok := d.pinSpan()
+	if !ok || !viaAllowed || !g.activeAllowed(d.Src) || !g.activeAllowed(d.Dst) {
+		return nil
+	}
+	return g.shortest(d.Src, d.Dst, via, span, nil, nil, false)[pathcost.Interactive]
+}
+
+// computePinned publishes the set of an explicit pin and reports whether it
+// did. An explicit choice takes precedence over hysteresis and recovery.
+// When it fails and is not strict, recovery applies only among ordinary
+// alternatives, so false sends the caller to the ordinary search.
+func (g *graph) computePinned(d Demand, via []NodeID, viaAllowed bool, out *PathTable) bool {
+	first := g.pinFirst(d, via, viaAllowed)
+	if first == nil && !d.PinStrict {
+		return false
+	}
+	var winners [3]*Path
+	if !d.PinStrict && g.in.Topo.Candidates > 1 {
+		winners = g.winners(d, nil)
+	}
+	ps := d.set().Clone()
+	ps.Paths, ps.Why = g.cands(d, nil, first, winners, true)
+	ps.Pinned, ps.PreferFirst = first != nil, first != nil
+	if first == nil {
+		ps.Why = []string{"pin_down"}
+	}
+	out.addPathSet(d.Src, ps)
+	return true
 }
 
 func (g *graph) demandChanged(d Demand, p pendingSwitch, waiting bool, changed map[Edge]struct{}) bool {
@@ -586,14 +620,7 @@ func (g *graph) planDemand(d Demand, plan func(NodeID, NodeID)) {
 		return
 	}
 	if len(d.Pin) > 0 {
-		if span, valid := d.pinSpan(); valid {
-			prev := d.Src
-			for _, n := range span {
-				plan(prev, n)
-				prev = n
-			}
-			plan(prev, d.Dst)
-		}
+		planPin(d, plan)
 		if d.PinStrict {
 			return
 		}
@@ -603,6 +630,24 @@ func (g *graph) planDemand(d Demand, plan func(NodeID, NodeID)) {
 		return
 	}
 	plan(d.Src, d.Dst)
+	planVia(d, vs, plan)
+}
+
+// planPin plans every link of the pinned span, ending at the destination.
+func planPin(d Demand, plan func(NodeID, NodeID)) {
+	span, valid := d.pinSpan()
+	if !valid {
+		return
+	}
+	prev := d.Src
+	for _, n := range span {
+		plan(prev, n)
+		prev = n
+	}
+	plan(prev, d.Dst)
+}
+
+func planVia(d Demand, vs []NodeID, plan func(NodeID, NodeID)) {
 	for _, v := range vs {
 		if v != d.Src && v != d.Dst {
 			plan(d.Src, v)
