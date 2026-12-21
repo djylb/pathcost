@@ -381,7 +381,7 @@ type EdgeState struct {
 	Directions [2]pathcost.Link // from A, from B
 	Cost       uint64
 	Usable     bool
-	down       bool // known down and unknown differ for a pinned edge
+	down       bool // unavailable or recorded but stale; cannot bootstrap a pin
 	Available  bool // the latest fresh report says Up
 }
 
@@ -460,11 +460,20 @@ func EdgeCost(in Inputs, e Edge) (uint64, bool, bool) {
 func (in Inputs) edgeState(e Edge) (EdgeState, bool) {
 	ab, up, lossDown, known := in.link(e.A, e.B)
 	if !up {
-		return EdgeState{down: known}, known
+		return EdgeState{down: known || in.hasRecordedMeasurement(e)}, known
 	}
 	ba, _, _ := in.Link(e.B, e.A)
 	cost := min(pathcost.Edge(ab, pathcost.Interactive), pathcost.Edge(ba, pathcost.Interactive))
 	return EdgeState{Directions: [2]pathcost.Link{ab, ba}, Cost: cost, Usable: !lossDown, Available: true}, true
+}
+
+func (in Inputs) hasRecordedMeasurement(e Edge) bool {
+	for _, m := range in.Links[e] {
+		if m.At != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Link is the edge from→to as the cost model takes it, with its
@@ -581,7 +590,15 @@ func (g *graph) usable(e Edge) bool { return g.edges[e].Usable }
 // out of adj so ordinary candidates never borrow that permission.
 func (g *graph) pinUsable(from, to NodeID) bool {
 	l, up, known := g.in.Link(from, to)
-	return (!known || up) && !l.Fee.Exhausted
+	if l.Fee.Exhausted {
+		return false
+	}
+	if known {
+		return up
+	}
+	// Bootstrap only links with no recorded measurement. Expiry of a
+	// report is not a new success and must not restore a failed pin.
+	return !g.in.hasRecordedMeasurement(MakeEdge(from, to))
 }
 
 // pathLinks are the directed links of the path p from src.

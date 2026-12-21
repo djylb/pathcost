@@ -46,6 +46,8 @@ measurement. `PathSet.Pinned` identifies that candidate and `PreferFirst`
 keeps it first for all classes. Set `PinStrict` to forbid alternatives.
 An unavailable strict pin returns an empty set with diagnostic `pin_down`.
 Otherwise ordinary candidates within `Allow` fill the remaining slots.
+Only an edge with no recorded measurement may bootstrap a pin. Expired
+reports require a fresh successful measurement before that edge is usable.
 
 For recovery from an outage, pass comparable per-link round trips with
 `LinkMeas.ProbeRTTus` and `LinkMeas.ProbeAt` and recompute when they
