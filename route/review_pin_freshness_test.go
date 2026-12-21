@@ -10,12 +10,14 @@ import (
 // Report expiry is not evidence that a previously failed pinned link recovered.
 // All times are explicit; no wall clock or scheduler timing is involved.
 func TestReviewPinNeedsFreshReportAfterObservation(t *testing.T) {
+	t.Parallel()
 	for _, strict := range []bool{false, true} {
 		name := "fallback"
 		if strict {
 			name = "strict"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			d := route.Demand{Src: 1, Dst: 3, Pin: []route.NodeID{2}, PinStrict: strict}
 			tp := topo(3, d)
 			tp.ProbeIntervalMS = 1
@@ -34,31 +36,36 @@ func TestReviewPinNeedsFreshReportAfterObservation(t *testing.T) {
 			setReport(2, 3, 1, true)
 			setReport(1, 3, 1, true)
 			pt, _ = route.Compute(route.Inputs{Topo: tp, Links: links, Now: 1}, pt, false)
-			if ps, _ := pt.SetOf(d); ps.Pinned {
+			if failed, _ := pt.SetOf(d); failed.Pinned {
 				t.Fatal("failed pin remained selected")
 			}
 			// The fallback stays fresh while the failed segment stops reporting.
 			setReport(2, 3, 17, true)
 			setReport(1, 3, 17, true)
 			pt, _ = route.Compute(route.Inputs{Topo: tp, Links: links, Now: 17}, pt, false)
-			ps, ok = pt.SetOf(d)
-			if !ok || ps.Pinned {
-				t.Fatalf("expired failure report restored pin: %+v", ps)
-			}
-			if strict {
-				if len(ps.Paths) != 0 || !isPinDown(ps.Why) {
-					t.Fatalf("strict stale pin should remain unavailable: %+v", ps)
-				}
-			} else if len(ps.Paths) != 1 || !slices.Equal(ps.Paths[0].Hops, []route.NodeID{3}) {
-				t.Fatalf("fresh fallback should remain selected: %+v", ps)
-			}
+			checkReviewStalePin(t, pt, d)
 			// A real fresh success, unlike expiry, permits the explicit pin again.
 			setReport(1, 2, 18, true)
 			pt, _ = route.Compute(route.Inputs{Topo: tp, Links: links, Now: 18}, pt, false)
-			if ps, _ := pt.SetOf(d); !ps.Pinned {
+			if restored, _ := pt.SetOf(d); !restored.Pinned {
 				t.Fatal("fresh successful report did not restore pin")
 			}
 		})
+	}
+}
+
+func checkReviewStalePin(t *testing.T, pt *route.PathTable, d route.Demand) {
+	t.Helper()
+	ps, ok := pt.SetOf(d)
+	if !ok || ps.Pinned {
+		t.Fatalf("expired failure report restored pin: %+v", ps)
+	}
+	if d.PinStrict {
+		if len(ps.Paths) != 0 || !isPinDown(ps.Why) {
+			t.Fatalf("strict stale pin should remain unavailable: %+v", ps)
+		}
+	} else if len(ps.Paths) != 1 || !slices.Equal(ps.Paths[0].Hops, []route.NodeID{3}) {
+		t.Fatalf("fresh fallback should remain selected: %+v", ps)
 	}
 }
 
@@ -88,6 +95,7 @@ func FuzzReviewPinReportFreshness(f *testing.F) {
 }
 
 func TestReviewPinTracksBootstrapEligibility(t *testing.T) {
+	t.Parallel()
 	d := route.Demand{Src: 1, Dst: 2, Pin: []route.NodeID{1, 2}, PinStrict: true}
 	tp := topo(2, d)
 	tp.ProbeIntervalMS = 1
