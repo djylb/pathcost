@@ -33,3 +33,6 @@ go.work.sum
 
 # Local working documents
 docs/
+
+# Built simulator
+/cmd/pathsim/pathsim

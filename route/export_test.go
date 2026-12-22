@@ -12,5 +12,5 @@ func HoldMSForTest(t *Topo) int64      { return t.holdMS() }
 
 func CurrentPathForTest(in Inputs, d Demand, hops []NodeID) (uint64, bool) {
 	g := buildGraph(in)
-	return g.interactivePath(d.Src, hops).CostUs, g.pathAllowed(d, hops, nil) && g.pathUp(d.Src, hops, false)
+	return g.interactivePath(d.Src, hops).CostUs, g.pathAllowed(d, hops) && g.pathUp(d.Src, hops, false)
 }

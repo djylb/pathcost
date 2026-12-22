@@ -28,6 +28,8 @@ const (
 	maxRateExclusive      = 1 << 64
 	maxDurationExclusive  = 1 << 63
 	traceColumns          = 2
+	viaAny                = "any"
+	viaAll                = "all"
 	scenarioStart         = 1 // ms; 0 is "no report"
 )
 
@@ -36,6 +38,7 @@ var (
 	errTrailingData     = errors.New("scenario: trailing data")
 	errDuplicateNode    = errors.New("duplicate node")
 	errInvalidPair      = errors.New("invalid or duplicate pair")
+	errViaMode          = errors.New("invalid via mode")
 	errPairMode         = errors.New("invalid pair mode")
 	errUnknownNode      = errors.New("unknown node")
 	errLinkEndpoints    = errors.New("invalid endpoints")
@@ -113,10 +116,11 @@ type LinkJSON struct {
 
 // DemandJSON is one demand.
 type DemandJSON struct {
-	Src   route.NodeID   `json:"src"`
-	Dst   route.NodeID   `json:"dst"`
-	Via   []route.NodeID `json:"via,omitempty"`
-	Allow []route.NodeID `json:"allow,omitempty"`
+	Src     route.NodeID   `json:"src"`
+	Dst     route.NodeID   `json:"dst"`
+	Via     []route.NodeID `json:"via,omitempty"`
+	ViaMode string         `json:"via_mode,omitempty"`
+	Allow   []route.NodeID `json:"allow,omitempty"`
 }
 
 // StepJSON changes measurements at a time (ms from the start).
@@ -273,18 +277,33 @@ func pairMode(mode string) (route.LinkMode, error) {
 	}
 }
 
+func (d DemandJSON) mode() (route.ViaMode, error) {
+	switch d.ViaMode {
+	case "", viaAny:
+		return route.ViaAny, nil
+	case viaAll:
+		return route.ViaAll, nil
+	default:
+		return route.ViaAny, fmt.Errorf("%w %q", errViaMode, d.ViaMode)
+	}
+}
+
 func (sc *Scenario) demands(t *route.Topo) ([]route.Demand, error) {
 	var ds []route.Demand
 
 	for _, d := range sc.Demand {
-		for _, group := range [][]route.NodeID{{d.Src, d.Dst}, d.Allow, d.Via} {
+		for _, group := range [][]route.NodeID{{d.Src, d.Dst}, d.Allow} {
 			for _, id := range group {
 				if !t.Nodes[id].Active {
 					return nil, fmt.Errorf("demand %d->%d: %w %d", d.Src, d.Dst, errUnknownNode, id)
 				}
 			}
 		}
-		ds = append(ds, route.Demand{Src: d.Src, Dst: d.Dst, Via: sorted(d.Via), Allow: sorted(d.Allow)})
+		mode, err := d.mode()
+		if err != nil {
+			return nil, err
+		}
+		ds = append(ds, route.Demand{Src: d.Src, Dst: d.Dst, Via: d.Via, ViaMode: mode, Allow: sorted(d.Allow)})
 	}
 	if len(sc.Demand) == 0 {
 		for _, a := range sc.Nodes {
@@ -381,6 +400,8 @@ type event struct {
 	Src         route.NodeID   `json:"src"`
 	Dst         route.NodeID   `json:"dst"`
 	Via         []route.NodeID `json:"via,omitempty"`
+	ViaMode     string         `json:"via_mode,omitempty"`
+	Reason      string         `json:"reason,omitempty"`
 	Paths       []pathJSON     `json:"paths,omitempty"`
 	From        []route.NodeID `json:"from,omitempty"`
 	To          []route.NodeID `json:"to,omitempty"`
@@ -392,6 +413,13 @@ type pathJSON struct {
 	BulkUs uint64         `json:"bulk_us"`
 	RtUs   uint64         `json:"realtime_us"`
 	Why    string         `json:"why"`
+}
+
+func noPathReason(ps route.PathSet) string {
+	if len(ps.Paths) == 0 && len(ps.Why) > 0 {
+		return ps.Why[0]
+	}
+	return ""
 }
 
 func visiblePaths(ps route.PathSet) []pathJSON {
@@ -446,11 +474,21 @@ func refreshReports(lt route.LinkTable, now, keep int64) {
 	}
 }
 
+func demandEvent(d route.Demand, now int64, preferFirst bool) event {
+	e := event{AtMS: now - scenarioStart, Src: d.Src, Dst: d.Dst, Via: d.Via, Allow: d.Allow, PreferFirst: preferFirst}
+	if d.ViaMode == route.ViaAll {
+		e.ViaMode = viaAll
+	} else if len(d.Via) != 0 {
+		e.ViaMode = viaAny
+	}
+	return e
+}
+
 func publishStep(tp *route.Topo, prev, pt *route.PathTable, now int64, all bool, emit func(event) error) error {
 	for _, d := range tp.Demand {
 		ps, _ := pt.SetOf(d)
 		old, _ := prev.SetOf(d)
-		e := event{AtMS: now - scenarioStart, Src: d.Src, Dst: d.Dst, Via: d.Via, Allow: d.Allow, PreferFirst: ps.PreferFirst}
+		e := demandEvent(d, now, ps.PreferFirst)
 		if firstChanged(old, ps) {
 			change := e
 			change.Kind, change.From, change.To = "switch", first(old), first(ps)
@@ -460,7 +498,7 @@ func publishStep(tp *route.Topo, prev, pt *route.PathTable, now int64, all bool,
 		}
 		paths := visiblePaths(ps)
 		if all || prev == nil || old.PreferFirst != ps.PreferFirst || !reflect.DeepEqual(visiblePaths(old), paths) {
-			e.Kind, e.Paths = "paths", paths
+			e.Kind, e.Paths, e.Reason = "paths", paths, noPathReason(ps)
 			if err := emit(e); err != nil {
 				return err
 			}
@@ -547,8 +585,8 @@ func first(ps route.PathSet) []route.NodeID {
 
 func printText(w io.Writer, e event) error {
 	via := ""
-	if len(e.Via) > 0 {
-		via = fmt.Sprintf(" via %v", e.Via)
+	if e.ViaMode != "" {
+		via = fmt.Sprintf(" via %s %v", e.ViaMode, e.Via)
 	}
 	if e.Allow != nil {
 		via += fmt.Sprintf(" allow %v", e.Allow)
@@ -564,6 +602,10 @@ func printText(w io.Writer, e event) error {
 		return outputError(err)
 	}
 	if len(e.Paths) == 0 {
+		if e.Reason != "" {
+			_, err := fmt.Fprintf(w, "             no path (%s)\n", e.Reason)
+			return outputError(err)
+		}
 		_, err := fmt.Fprintln(w, "             no path")
 		return outputError(err)
 	}

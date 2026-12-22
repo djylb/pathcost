@@ -245,8 +245,8 @@ func TestVia(t *testing.T) {
 		tp.Nodes[id] = n
 	}
 	pt, _ = route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
-	if _, ok := pt.Set(1, 4, []route.NodeID{2, 3}); ok {
-		t.Fatal("via without transit nodes has a path")
+	if ps, ok := pt.Set(1, 4, []route.NodeID{2, 3}); !ok || !ps.InvalidVia || len(ps.Paths) != 0 {
+		t.Fatalf("via without transit nodes: %+v", ps)
 	}
 }
 

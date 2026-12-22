@@ -134,12 +134,22 @@ type Cover struct {
 	BiasUs int64
 }
 
-// Demand is one (source, destination, via) to compute paths for; Via is
-// the set of nodes one of which the path must cross (the source or
-// destination in it satisfies it), ascending.
+// ViaMode specifies how a path must visit a demand's Via nodes.
+type ViaMode uint8
+
+const (
+	// ViaAny accepts a path through at least one listed node.
+	ViaAny ViaMode = iota
+	// ViaAll requires every listed node, in any order.
+	ViaAll
+)
+
+// Demand describes the paths to compute between two endpoints.
 type Demand struct {
 	Src, Dst NodeID
-	Via      []NodeID
+	// Via lists distinct nodes in any order. Both endpoints count as
+	// visited. An empty list imposes no constraint.
+	Via []NodeID
 	// Allow is the set of nodes the path may use, ascending: every hop,
 	// the source and destination included, is one of them; nil is no
 	// limit.
@@ -148,6 +158,7 @@ type Demand struct {
 	// the sequence. PinStrict disables ordinary alternatives.
 	Pin       []NodeID
 	PinStrict bool
+	ViaMode   ViaMode // defaults to ViaAny
 }
 
 // pinSpan returns the required intermediate nodes. A non-nil empty
@@ -174,7 +185,11 @@ func (d Demand) key() string {
 	b.WriteByte(':')
 	b.WriteString(strconv.FormatInt(int64(d.Dst), 10))
 	if len(d.Via) > 0 {
-		appendNodeKey(&b, 'v', d.Via)
+		appendNodeKey(&b, 'v', sortedVia(d.Via))
+	}
+	if d.ViaMode != ViaAny {
+		b.WriteByte('m')
+		b.WriteString(strconv.Itoa(int(d.ViaMode)))
 	}
 	if d.Allow != nil {
 		appendNodeKey(&b, 'a', d.Allow)
@@ -204,7 +219,7 @@ func appendNodeKey(b *strings.Builder, prefix byte, nodes []NodeID) {
 type Topo struct {
 	Nodes  map[NodeID]Node
 	Cover  map[Edge]Cover
-	Demand []Demand // sorted by (Src, Dst, Via, Allow, Pin, PinStrict), unique (SortDemand)
+	Demand []Demand // sorted by (Src, Dst, Via, ViaMode, Allow, Pin, PinStrict), unique (SortDemand)
 	// MaxHops bounds the edges of a path. Candidates caps the paths per
 	// demand. Fresh selection reserves distinct best paths in interactive,
 	// realtime, bulk order before adding edge-diverse alternatives.
@@ -292,8 +307,13 @@ func sameNode(n, m Node) bool {
 		n.BiasUs == m.BiasUs && maps.Equal(n.Fees, m.Fees)
 }
 
-// SortDemand sorts and dedups ds.
+// SortDemand sorts and deduplicates ds in place, ordering each Via
+// list without modifying its backing array. Duplicate nodes are kept
+// for Compute to diagnose.
 func SortDemand(ds []Demand) []Demand {
+	for i := range ds {
+		ds[i].Via = sortedVia(ds[i].Via)
+	}
 	slices.SortFunc(ds, func(a, b Demand) int {
 		if c := cmp.Compare(a.Src, b.Src); c != 0 {
 			return c
@@ -335,10 +355,14 @@ type PathSet struct {
 	Pin   []NodeID
 	Paths []Path
 	// Why gives one human-readable diagnostic per path in the same order.
-	// An unavailable strict pin has no paths and Why ["pin_down"].
+	// For an empty set, Why holds a reason such as "pin_down" for an
+	// unavailable strict pin or "unreachable" for a valid Via demand.
 	// The text is unstable and must not be parsed.
-	Why       []string
-	PinStrict bool
+	Why     []string
+	ViaMode ViaMode
+	// InvalidVia reports an impossible Via constraint. Why[0] explains it.
+	InvalidVia bool
+	PinStrict  bool
 	// Pinned reports that the first candidate follows Pin.
 	Pinned bool
 	// PreferFirst applies the first path to all flow classes for a pin or after a
@@ -396,12 +420,14 @@ func (t *PathTable) Edge(e Edge) (EdgeState, bool) {
 	return state, ok
 }
 
-// Set returns src's set for (dst, via) without an Allow limit.
+// Set looks up a ViaAny demand without Allow or Pin. Use SetOf for ViaAll.
 func (t *PathTable) Set(src, dst NodeID, via []NodeID) (PathSet, bool) {
 	return t.SetOf(Demand{Src: src, Dst: dst, Via: via})
 }
 
 // SetOf returns a borrowed read-only set. Its slices can span table generations.
+// The bool reports a published set, which can be empty. Check len(set.Paths)
+// before using a path and set.InvalidVia for a rejected Via constraint.
 // Compute copies demand keys into the snapshot. Clone the returned set to edit its slices.
 func (t *PathTable) SetOf(d Demand) (PathSet, bool) {
 	if t == nil {
@@ -416,12 +442,13 @@ func (t *PathTable) SetOf(d Demand) (PathSet, bool) {
 }
 
 func (d Demand) set() PathSet {
-	return PathSet{Dst: d.Dst, Via: d.Via, Allow: d.Allow, Pin: d.Pin, PinStrict: len(d.Pin) > 0 && d.PinStrict}
+	return PathSet{Dst: d.Dst, Via: sortedVia(d.Via), ViaMode: d.ViaMode, Allow: d.Allow, Pin: d.Pin, PinStrict: len(d.Pin) > 0 && d.PinStrict}
 }
 func cmpSet(a, b PathSet) int {
 	return cmp.Or(
 		cmp.Compare(a.Dst, b.Dst),
 		slices.Compare(a.Via, b.Via),
+		cmp.Compare(a.ViaMode, b.ViaMode),
 		cmpAllow(a.Allow, b.Allow),
 		slices.Compare(a.Pin, b.Pin),
 		cmpFalseFirst(a.PinStrict, b.PinStrict),
@@ -619,29 +646,27 @@ func (g *graph) pathLinks(src NodeID, p []NodeID) []pathcost.Link {
 }
 
 // pathAllowed checks the constraints shared by selection and recovery.
-func (g *graph) pathAllowed(d Demand, p []NodeID, via []NodeID) bool {
+func (g *graph) pathAllowed(d Demand, p []NodeID) bool {
 	strict := len(d.Pin) > 0 && d.PinStrict
 	if strict && !d.followsPin(p) {
 		return false
 	}
-	if len(p) == 0 || len(p) > g.in.Topo.MaxHops || !g.activeAllowed(d.Src) {
+	if len(p) == 0 || p[len(p)-1] != d.Dst || len(p) > g.in.Topo.MaxHops || !g.activeAllowed(d.Src) {
 		return false
 	}
-	return g.stepsAllowed(d, p, via, strict)
+	return g.stepsAllowed(d, p, strict)
 }
 
 // stepsAllowed checks each node and link of p and that p visits via.
-func (g *graph) stepsAllowed(d Demand, p, via []NodeID, strictPin bool) bool {
+func (g *graph) stepsAllowed(d Demand, p []NodeID, strictPin bool) bool {
 	prev := d.Src
-	hit := len(via) == 0 || slices.Contains(via, d.Src)
 	for i, n := range p {
 		if !g.pathNodeAllowed(n, i == len(p)-1) || !g.stepAllowed(prev, n, strictPin) {
 			return false
 		}
-		hit = hit || slices.Contains(via, n)
 		prev = n
 	}
-	return hit
+	return d.visitsVia(p)
 }
 
 // followsPin reports that p is the pinned span followed by the destination.

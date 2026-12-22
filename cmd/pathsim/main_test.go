@@ -209,3 +209,24 @@ func TestHiddenLinkChangeEmitsNoEvent(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+func TestViaModes(t *testing.T) {
+	t.Parallel()
+	const sc = `{"nodes":[{"id":1},{"id":2},{"id":3},{"id":4}], "max_hops":3, "candidates":1,
+	  "demand":[{"src":1,"dst":4,"via":[3,2],"via_mode":"all"},{"src":1,"dst":4,"via":[2,3],"via_mode":"any"},
+	            {"src":1,"dst":4,"via":[2,2],"via_mode":"all"},{"src":1,"dst":4,"via":[9],"via_mode":"all"}],
+	  "links":[{"a":1,"b":3,"rtt_ms":1},{"a":3,"b":2,"rtt_ms":10},{"a":2,"b":4,"rtt_ms":1},{"a":3,"b":4,"rtt_ms":1}]}`
+	out := runOut(t, sc, "-")
+	for _, want := range []string{"via any [2 3]:\n             [3 4]", "via all [2 3]:\n             [3 2 4]", "duplicate via node 2", "unknown via node 9"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %s", want, out)
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(runOut(t, sc, "-json", "-")), "\n")
+	if len(lines) != 4 || !strings.Contains(lines[0], `"reason":"duplicate`) || !strings.Contains(lines[1], `"via_mode":"any"`) || !strings.Contains(lines[2], `"via_mode":"all"`) {
+		t.Fatal(lines)
+	}
+	if err := run([]string{"-"}, strings.NewReader(strings.ReplaceAll(sc, `"all"`, `"unknown"`)), io.Discard); !errors.Is(err, errViaMode) {
+		t.Fatal(err)
+	}
+}

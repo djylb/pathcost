@@ -15,7 +15,7 @@ networks, in pure Go (standard library only).
   `Hysteresis` decides when a cheaper alternative replaces a choice;
   `Band` quantises costs into 6 bits.
 - `route`: up to K candidate paths per demand with hop limits, transit
-  nodes, via and allow constraints, edge-diverse alternatives, the
+  nodes, any or all via nodes, an allowed set, edge-diverse alternatives, the
   cheapest path per flow class, hysteresis and incremental recomputation;
   also the probe lists (who measures whom, relays included).
 - `probe`: link estimates from probe round trips and losses or from a
@@ -39,13 +39,54 @@ structural change. Snapshots and all borrowed slices are read-only. To extend a
 path, concatenate its Links with the next segment and call pathcost.Path.
 Self demands and self loops yield no route.
 
+## Visiting named nodes
+
+Use `ViaMode: route.ViaAll` to visit every node in `Via` in any order.
+For example, a path from 1 to 4 that must pass through 2 and 3 needs at
+least three hops. Even with a single candidate slot, the search considers
+both orders before choosing the best valid path.
+
+```go
+d := route.Demand{Src: 1, Dst: 4, Via: []route.NodeID{2, 3}, ViaMode: route.ViaAll}
+t := &route.Topo{
+    Nodes: nodes, MaxHops: 3, Candidates: 1,
+    Demand: route.SortDemand([]route.Demand{d}),
+}
+pt, _ := route.Compute(route.Inputs{Topo: t, Links: links, Now: nowMS}, nil, true)
+if ps, ok := pt.SetOf(d); ok {
+    if len(ps.Paths) == 0 {
+        fmt.Println(ps.InvalidVia, ps.Why[0])
+    } else {
+        fmt.Println(ps.Paths[0].Hops)
+    }
+}
+```
+
+Use `route.ViaAny` (the default) for interchangeable gateways, where
+visiting one is enough. `PathTable.Set` looks up this mode with no
+`Allow` or `Pin`. Use `SetOf` with the full demand for either mode.
+The order of `Via` does not affect lookup or selection. Endpoints count
+as visited and take no intermediate slots. An empty list is unrestricted.
+
+Both modes reject duplicate or unknown IDs. Required relays must be
+active, allowed and able to transit. With `ViaAny`, one eligible choice
+suffices. An impossible constraint, including too few hops, yields an
+empty set with `InvalidVia` true and a displayable reason in `Why[0]`.
+For a valid via demand with no measured route, `InvalidVia` is false and
+the reason is `unreachable`. Before measurements arrive, `ViaAll` plans
+probes from the source to each required relay, between every pair of
+required relays, and from each relay to the destination.
+
+## Pins and recovery
+
 Use `Demand.Pin` to require an ordered sequence of adjacent nodes. An
 endpoint in that sequence trims the part outside the trip. The first
 candidate follows the pin whenever possible, including before the first
 measurement. `PathSet.Pinned` identifies that candidate and `PreferFirst`
 keeps it first for all classes. Set `PinStrict` to forbid alternatives.
 An unavailable strict pin returns an empty set with diagnostic `pin_down`.
-Otherwise ordinary candidates within `Allow` fill the remaining slots.
+The pin and every alternative must satisfy both `Via` and `Allow`.
+A strict pin that omits required visits gives an `InvalidVia` diagnostic.
 Only an edge with no recorded measurement may bootstrap a pin. Expired
 reports require a fresh successful measurement before that edge is usable.
 
@@ -79,6 +120,12 @@ overrides (`auto`/`must`/`forbid`, bias, exhausted), link measurements,
 demands (none: every pair) and timed measurement changes; the output is
 the candidate paths with their costs per class and every switch of a
 first path.
+
+A demand such as `{"src":1,"dst":4,"via":[2,3],"via_mode":"all"}`
+requires both relays. Set `max_hops` to at least 3 for this example.
+Use `"via_mode":"any"` or omit the mode for interchangeable relays.
+The simulator includes the mode in path and switch events and reports
+a no-path diagnostic in `reason` when available.
 
 The scenario's `switch` object accepts `gain_pct` and `hold`. Zero selects
 the default for either field.

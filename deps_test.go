@@ -15,7 +15,7 @@ import (
 	"testing"
 )
 
-// Check sources in both modules, including tests and platform-specific files.
+// Check library and simulator sources, including tests and platform-specific files.
 func TestStdlibOnly(t *testing.T) {
 	t.Parallel()
 

@@ -42,3 +42,31 @@ func ExampleCompute() {
 	// [2 3]
 	// [3]
 }
+
+// A cheaper path through just one relay cannot take the only slot.
+func ExampleDemand() {
+	d := route.Demand{Src: 1, Dst: 4, Via: []route.NodeID{2, 3}, ViaMode: route.ViaAll}
+	topo := &route.Topo{
+		Nodes: map[route.NodeID]route.Node{}, MaxHops: 3, Candidates: 1,
+		Demand: route.SortDemand([]route.Demand{d}),
+	}
+	for id := route.NodeID(1); id <= 4; id++ {
+		topo.Nodes[id] = route.Node{ID: id, Active: true, Transit: true}
+	}
+	links := route.LinkTable{}
+	for _, e := range []route.Edge{{1, 3}, {2, 3}, {2, 4}, {3, 4}} {
+		links[e] = [2]route.LinkMeas{{At: 1, Up: true, RTTus: 1000}}
+	}
+	in := route.Inputs{Topo: topo, Links: links, Now: 1}
+	table, _ := route.Compute(in, nil, true)
+	ps, _ := table.SetOf(d)
+	fmt.Println(ps.Paths[0].Hops)
+
+	topo.MaxHops = 2
+	table, _ = route.Compute(in, table, true)
+	ps, _ = table.SetOf(d)
+	fmt.Println(len(ps.Paths), ps.InvalidVia)
+	// Output:
+	// [3 2 4]
+	// 0 true
+}

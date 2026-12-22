@@ -352,8 +352,9 @@ func TestDemandKeysBelongToSnapshot(t *testing.T) {
 		t.Fatal("snapshot key changed")
 	}
 	next, dirty := route.Compute(in, pt, true)
-	if _, ok := dirty[1]; !ok || len(next.BySrc[1]) != 0 {
-		t.Fatal("source change missed")
+	ps, found := next.SetOf(tp.Demand[0])
+	if _, ok := dirty[1]; !ok || !found || !ps.InvalidVia || len(ps.Paths) != 0 || len(next.BySrc[1]) != 1 {
+		t.Fatalf("source change missed: %+v", next.BySrc[1])
 	}
 }
 

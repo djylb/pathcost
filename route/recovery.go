@@ -20,8 +20,8 @@ type recovery struct {
 
 // recover handles a first path lost to an outage, preserving its identity
 // even when it drops out of the candidate set or no fallback is available.
-func (g *graph) recover(d Demand, via []NodeID, old PathSet, p pendingSwitch, rebuild bool) (PathSet, pendingSwitch, bool) {
-	current, p, usable, recovering := g.startRecovery(d, via, old, p)
+func (g *graph) recover(d Demand, old PathSet, p pendingSwitch, rebuild bool) (PathSet, pendingSwitch, bool) {
+	current, p, usable, recovering := g.startRecovery(d, old, p)
 	if !recovering {
 		return PathSet{}, p, false
 	}
@@ -32,10 +32,10 @@ func (g *graph) recover(d Demand, via []NodeID, old PathSet, p pendingSwitch, re
 
 	if !usable {
 		if available {
-			ps := g.recoveredSet(d, via, p.hops, "recovered: previous path available while current path is down")
+			ps := g.recoveredSet(d, p.hops, "recovered: previous path available while current path is down")
 			return ps, pendingSwitch{}, true
 		}
-		ps := g.candidates(d, via, nil, g.winners(d, via))
+		ps := g.candidates(d, nil, g.winners(d))
 		ps.PreferFirst = len(ps.Paths) > 0
 		p.recovery = &recovery{}
 		return ps, p, true
@@ -45,7 +45,7 @@ func (g *graph) recover(d Demand, via []NodeID, old PathSet, p pendingSwitch, re
 		var ready bool
 		p, ready = g.recoveryRound(d.Src, current, p)
 		if ready {
-			ps := g.recoveredSet(d, via, p.hops, fmt.Sprintf("recovered: RTT at least %d%% lower for %d new probe rounds", g.in.Topo.Switch.GainPct, g.in.Topo.Switch.Hold))
+			ps := g.recoveredSet(d, p.hops, fmt.Sprintf("recovered: RTT at least %d%% lower for %d new probe rounds", g.in.Topo.Switch.GainPct, g.in.Topo.Switch.Hold))
 			return ps, pendingSwitch{}, true
 		}
 	}
@@ -53,31 +53,31 @@ func (g *graph) recover(d Demand, via []NodeID, old PathSet, p pendingSwitch, re
 		// Probe evidence can change without changing any effective link.
 		return old, p, true
 	}
-	ps, p := g.rebuildRecovery(d, via, current, old, p)
+	ps, p := g.rebuildRecovery(d, current, old, p)
 	return ps, p, true
 }
 
-func (g *graph) startRecovery(d Demand, via []NodeID, old PathSet, p pendingSwitch) ([]NodeID, pendingSwitch, bool, bool) {
+func (g *graph) startRecovery(d Demand, old PathSet, p pendingSwitch) ([]NodeID, pendingSwitch, bool, bool) {
 	var current []NodeID
 	if len(old.Paths) > 0 {
 		current = old.Paths[0].Hops
 	}
-	allowed := g.pathAllowed(d, current, via)
+	allowed := g.pathAllowed(d, current)
 	usable := allowed && g.pathUp(d.Src, current, true)
 	if p.recovery == nil {
 		if usable || !allowed {
 			return current, p, usable, false
 		}
 		p = pendingSwitch{hops: current, since: g.in.Now, recovery: &recovery{}}
-	} else if !g.pathAllowed(d, p.hops, via) {
+	} else if !g.pathAllowed(d, p.hops) {
 		return current, pendingSwitch{}, usable, false
 	}
 	return current, p, usable, true
 }
 
-func (g *graph) rebuildRecovery(d Demand, via, current []NodeID, old PathSet, p pendingSwitch) (PathSet, pendingSwitch) {
+func (g *graph) rebuildRecovery(d Demand, current []NodeID, old PathSet, p pendingSwitch) (PathSet, pendingSwitch) {
 	g.excluded = p.hops
-	ps, alt := g.pathSet(d, via, old, p.recovery.alternative)
+	ps, alt := g.pathSet(d, old, p.recovery.alternative)
 	g.excluded = nil
 	r := *p.recovery
 	if len(ps.Paths) == 0 || !slices.Equal(current, ps.Paths[0].Hops) {
@@ -89,9 +89,9 @@ func (g *graph) rebuildRecovery(d Demand, via, current []NodeID, old PathSet, p 
 	return ps, p
 }
 
-func (g *graph) recoveredSet(d Demand, via, hops []NodeID, why string) PathSet {
-	winners := g.winners(d, via)
-	ps := g.candidates(d, via, g.retained(d.Src, hops, winners), winners)
+func (g *graph) recoveredSet(d Demand, hops []NodeID, why string) PathSet {
+	winners := g.winners(d)
+	ps := g.candidates(d, g.retained(d.Src, hops, winners), winners)
 	ps.Why[0], ps.PreferFirst = why, true
 	return ps
 }
