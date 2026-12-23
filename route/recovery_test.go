@@ -122,6 +122,32 @@ func TestRecoveryRequiresAllHopsAndRespectsAvailability(t *testing.T) {
 	f.run(false, []route.NodeID{3})
 }
 
+// When the fallback breaks too, the returned path competes with the other
+// relays by cost. As the only usable one it is taken at once.
+func TestRecoveryAfterFallbackBreaks(t *testing.T) {
+	t.Parallel()
+
+	for _, other := range []bool{false, true} {
+		f := newRecoveryFixture(t)
+		f.topo = topo(4, route.Demand{Src: 1, Dst: 3})
+		f.run(true, []route.NodeID{3})
+		f.fail(f.now+1, 1)
+		f.run(false, []route.NodeID{2, 3})
+		f.now++
+		f.put(1, 3, true, f.now, 300_000, 0)
+		f.put(2, 3, false, f.now, 0, 0)
+		want := []route.NodeID{3}
+		if other {
+			f.put(1, 4, true, f.now, 22_500, 0)
+			f.put(3, 4, true, f.now, 22_500, 0)
+			want = []route.NodeID{4, 3}
+		}
+		if ps := f.run(false, want); ps.PreferFirst {
+			t.Fatal("a path picked by cost is preferred for every class")
+		}
+	}
+}
+
 func TestRecoveryDropsForbiddenPath(t *testing.T) {
 	t.Parallel()
 

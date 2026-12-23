@@ -21,8 +21,10 @@
 // RTT over the same number of consecutive fresh rounds. Links that went
 // down together return one after another: with Inputs.Interim the path
 // that is complete first only stands in, and the next computation without
-// it compares all usable paths freely, a lost one included. A lost path
-// that is available but not usable is taken only when no path is usable.
+// it compares all usable paths freely, a lost one included. The same holds
+// when the fallback breaks while the lost path is usable. A lost path that
+// is available but too lossy to be usable is a last resort then, and
+// yields to the first usable path at once.
 //
 // Compute also yields the probe lists: which node measures which peer,
 // relays included when a demand pair is down, one relay per pair in turn

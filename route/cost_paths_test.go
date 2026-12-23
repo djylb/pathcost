@@ -121,7 +121,8 @@ func TestPinnedRelayReservesClassSlots(t *testing.T) {
 	if got := hops(set(t, pt, 1, 6)); !slices.EqualFunc(got, want, slices.Equal) {
 		t.Fatalf("got %v want %v", got, want)
 	}
-	// Fail the relay, then restore it as the direct fallback goes down.
+	// Fail the relay, then restore it as the direct fallback goes down: it
+	// has to win its slot by cost.
 	failed := maps.Clone(before)
 	down(failed, 1, 2)
 	fallback, _ := route.Compute(route.Inputs{Topo: tp, Links: failed, Now: now + 1}, prev, false)
@@ -133,7 +134,8 @@ func TestPinnedRelayReservesClassSlots(t *testing.T) {
 	down(restored, 1, 6)
 	recovered, _ := route.Compute(route.Inputs{Topo: tp, Links: restored, Now: now + 2}, fallback, false)
 	ps := set(t, recovered, 1, 6)
-	if !ps.PreferFirst || !slices.EqualFunc(hops(ps), want, slices.Equal) {
+	want = [][]route.NodeID{{3, 6}, {5, 6}, {4, 6}}
+	if ps.PreferFirst || !slices.EqualFunc(hops(ps), want, slices.Equal) {
 		t.Fatalf("recovered paths %v, prefer first %t, want %v", hops(ps), ps.PreferFirst, want)
 	}
 }

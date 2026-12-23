@@ -20,8 +20,10 @@ type recovery struct {
 
 // recover handles a first path lost to an outage, preserving its identity
 // even when it drops out of the candidate set or no fallback is available.
-// A lost path that is available but not usable (heavy loss) is taken only
-// when nothing usable is left.
+// Once the path in use is gone too, or while there is none, a usable lost
+// path competes by cost, and one that is only available (heavy loss) is a
+// last resort. While a path is in use, the rounds judge the lost one by its
+// probed round trips alone: the loss window still holds the outage.
 func (g *graph) recover(d Demand, old PathSet, p pendingSwitch, rebuild bool) (PathSet, pendingSwitch, bool) {
 	current, p, usable, recovering := g.startRecovery(d, old, p)
 	if !recovering {
@@ -33,14 +35,13 @@ func (g *graph) recover(d Demand, old PathSet, p pendingSwitch, rebuild bool) (P
 	}
 
 	if !usable {
-		up := g.pathUp(d.Src, p.hops, false)
-		if up && len(current) == 0 {
-			// Nothing is in use, so the lost path competes like any other.
+		if g.pathUp(d.Src, p.hops, false) {
+			// No path in use is left, so the lost one competes by cost.
 			return PathSet{}, pendingSwitch{}, false
 		}
 		winners := g.winners(d)
-		if up || available && winners[pathcost.Interactive] == nil {
-			ps := g.recoveredSet(d, p.hops, "recovered: previous path available while current path is down")
+		if available && winners[pathcost.Interactive] == nil {
+			ps := g.recoveredSet(d, p.hops, "recovered: previous path available while no path is usable")
 			return ps, pendingSwitch{}, true
 		}
 		ps := g.candidates(d, nil, winners)

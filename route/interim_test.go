@@ -161,5 +161,10 @@ func TestInterimLastResort(t *testing.T) {
 			want = []route.NodeID{2, 3}
 		}
 		f.run(false, want)
+
+		// It still yields at once when it was settled as the only path.
+		f.now++
+		f.put(1, 2, true, f.now, 160_000, 0)
+		f.run(false, []route.NodeID{2, 3})
 	}
 }

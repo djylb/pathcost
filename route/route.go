@@ -340,7 +340,7 @@ type Inputs struct {
 	// provisional: until a computation without Interim, every later pick
 	// for that demand is made as if there were no current path, with no
 	// hysteresis in its favor. A path lost to an outage before that stays
-	// the recovery candidate.
+	// the recovery candidate until it is usable again.
 	Interim bool
 }
 
@@ -398,7 +398,7 @@ type PathTable struct {
 	// pending holds switches keyed by demand: a cheaper path or a failed path.
 	pending map[string]pendingSwitch
 	// provisional holds the keys of demands whose first path was picked
-	// from none by an Inputs.Interim computation.
+	// from none by an Inputs.Interim computation, or is a lossy last resort.
 	provisional map[string]struct{}
 }
 
