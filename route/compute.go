@@ -348,10 +348,13 @@ func (g *graph) computeDemand(d Demand, prev, out *PathTable, full bool, changed
 		}
 		return
 	}
-	if provisional {
+	if provisional && g.winners(d)[pathcost.Interactive] != nil {
 		old = PathSet{} // the pick is made anew, whatever stood in
 	}
-	g.selectPaths(d, old, p, out, rebuild)
+	standsIn := g.in.Interim && (provisional || !g.firstUp(d, old))
+	if picked := g.selectPaths(d, old, p, out, rebuild); picked && standsIn {
+		out.provisional[d.key()] = struct{}{}
+	}
 }
 
 func (t *PathTable) isProvisional(d Demand) bool {
@@ -362,34 +365,34 @@ func (t *PathTable) isProvisional(d Demand) bool {
 	return ok
 }
 
-// firstUp reports a current first path that d may use and that is up.
+// firstUp reports a current first path that d may use and that is available.
 func (g *graph) firstUp(d Demand, old PathSet) bool {
 	return len(old.Paths) > 0 && g.pathAllowed(d, old.Paths[0].Hops) && g.pathUp(d.Src, old.Paths[0].Hops, true)
 }
 
-func (g *graph) selectPaths(d Demand, old PathSet, p pendingSwitch, out *PathTable, rebuild bool) {
+// selectPaths publishes the set of d. It reports whether paths were picked
+// by cost, not by a pin.
+func (g *graph) selectPaths(d Demand, old PathSet, p pendingSwitch, out *PathTable, rebuild bool) bool {
 	if reason := g.viaProblem(d); reason != "" {
 		ps := d.set().Clone()
 		ps.InvalidVia, ps.Why = true, []string{reason}
 		out.addPathSet(d.Src, ps)
-		return
+		return false
 	}
 	if len(d.Pin) > 0 {
 		if g.computePinned(d, out) {
-			return
+			return false
 		}
 		if old.Pinned {
 			old = PathSet{}
 		}
 	}
 	if !g.allowed(d.Src) || !g.allowed(d.Dst) {
-		return
+		return false
 	}
 	ps := g.updateDemand(d, old, p, out, rebuild)
-	if g.in.Interim && len(ps.Paths) > 0 && !g.firstUp(d, old) {
-		out.provisional[d.key()] = struct{}{}
-	}
 	out.addPathSet(d.Src, ps)
+	return len(ps.Paths) > 0
 }
 
 // pinFirst is the path following d's pin, or nil when the pin is unavailable.

@@ -101,7 +101,9 @@ order candidates by flow class.
 Links that went down together return one after another. To use the first
 complete path before all of them are in, compute with `Inputs.Interim`:
 its pick only stands in, and the next computation without `Interim`
-compares all paths with no hysteresis in its favor.
+compares all usable paths with no hysteresis in its favor. A path lost to
+an outage has no advantage in that comparison either; if it is still down
+or loses half its packets by then, it stays a recovery candidate.
 
 ## Simulator
 
