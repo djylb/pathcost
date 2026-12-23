@@ -18,7 +18,10 @@
 // unusable); published segments track effective link changes. A path lost to
 // an outage stays a recovery candidate. While a fallback is up,
 // returning to the failed path requires the configured gain in probed
-// RTT over the same number of consecutive fresh rounds.
+// RTT over the same number of consecutive fresh rounds. Links that went
+// down together return one after another: with Inputs.Interim the path
+// that is complete first only stands in, and the next computation without
+// it compares all of them freely.
 //
 // Compute also yields the probe lists: which node measures which peer,
 // relays included when a demand pair is down, one relay per pair in turn

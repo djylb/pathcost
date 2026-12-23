@@ -98,6 +98,11 @@ Each round needs a new observation for every hop on both paths.
 `PathSet.PreferFirst` carries the recovery decision to consumers that
 order candidates by flow class.
 
+Links that went down together return one after another. To use the first
+complete path before all of them are in, compute with `Inputs.Interim`:
+its pick only stands in, and the next computation without `Interim`
+compares all paths with no hysteresis in its favor.
+
 ## Simulator
 
 Install the simulator with Go:

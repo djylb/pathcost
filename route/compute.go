@@ -286,7 +286,7 @@ func Compute(in Inputs, prev *PathTable, full bool) (*PathTable, map[NodeID]stru
 	in.Now = max(in.Now, 0)
 	g := buildGraph(in)
 	changed := g.changedEdges(prev, full)
-	out := &PathTable{offline: maps.Clone(in.Offline), BySrc: map[NodeID][]PathSet{}, used: g.edges, pending: map[string]pendingSwitch{}}
+	out := &PathTable{offline: maps.Clone(in.Offline), BySrc: map[NodeID][]PathSet{}, used: g.edges, pending: map[string]pendingSwitch{}, provisional: map[string]struct{}{}}
 	presenceChanged := prev != nil && !maps.Equal(prev.offline, in.Offline)
 	for _, d := range in.Topo.Demand {
 		if d.Src == d.Dst {
@@ -336,15 +336,35 @@ func (g *graph) computeDemand(d Demand, prev, out *PathTable, full bool, changed
 	p, waiting := prev.pendingFor(d)
 	recovering := p.recovery != nil
 	g.constrain(d)
-	rebuild := full || g.demandChanged(d, p, waiting, changed)
+	provisional := prev.isProvisional(d)
+	rebuild := full || g.demandChanged(d, p, waiting, changed) || provisional && !g.in.Interim
 	if !rebuild && !recovering {
 		out.addPathSet(d.Src, old)
 		if waiting {
 			out.wait(d.key(), p, g.in.Topo.holdMS())
 		}
+		if provisional {
+			out.provisional[d.key()] = struct{}{}
+		}
 		return
 	}
+	if provisional {
+		old = PathSet{} // the pick is made anew, whatever stood in
+	}
 	g.selectPaths(d, old, p, out, rebuild)
+}
+
+func (t *PathTable) isProvisional(d Demand) bool {
+	if t == nil || len(t.provisional) == 0 {
+		return false
+	}
+	_, ok := t.provisional[d.key()]
+	return ok
+}
+
+// firstUp reports a current first path that d may use and that is up.
+func (g *graph) firstUp(d Demand, old PathSet) bool {
+	return len(old.Paths) > 0 && g.pathAllowed(d, old.Paths[0].Hops) && g.pathUp(d.Src, old.Paths[0].Hops, true)
 }
 
 func (g *graph) selectPaths(d Demand, old PathSet, p pendingSwitch, out *PathTable, rebuild bool) {
@@ -366,6 +386,9 @@ func (g *graph) selectPaths(d Demand, old PathSet, p pendingSwitch, out *PathTab
 		return
 	}
 	ps := g.updateDemand(d, old, p, out, rebuild)
+	if g.in.Interim && len(ps.Paths) > 0 && !g.firstUp(d, old) {
+		out.provisional[d.key()] = struct{}{}
+	}
 	out.addPathSet(d.Src, ps)
 }
 

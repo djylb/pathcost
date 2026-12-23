@@ -335,6 +335,13 @@ type Inputs struct {
 	Now     int64 // nonnegative monotonic milliseconds; negative values use zero
 	// Changed optionally marks edges for reconsideration. Compute detects effective link changes itself.
 	Changed map[Edge]struct{}
+	// Interim marks a computation made while links are still returning. A
+	// first path it picks for a demand that had no usable one is
+	// provisional: until a computation without Interim, every later pick
+	// for that demand is made as if there were no current path, with no
+	// hysteresis in its favor. A path lost to an outage before that stays
+	// the recovery candidate.
+	Interim bool
 }
 
 // Path is one candidate: the hops after the source, the last the
@@ -390,6 +397,9 @@ type PathTable struct {
 	used map[Edge]EdgeState
 	// pending holds switches keyed by demand: a cheaper path or a failed path.
 	pending map[string]pendingSwitch
+	// provisional holds the keys of demands whose first path was picked
+	// from none by an Inputs.Interim computation.
+	provisional map[string]struct{}
 }
 
 // pendingSwitch is a first path waiting to replace the current one. since is

@@ -183,8 +183,17 @@ func (f *recoveryFixture) refresh() {
 
 func (f *recoveryFixture) run(full bool, want []route.NodeID) route.PathSet {
 	f.t.Helper()
-	f.table, _ = route.Compute(route.Inputs{Topo: f.topo, Links: f.links, Now: f.now}, f.table, full)
+	return f.compute(route.Inputs{}, full, want)
+}
+
+func (f *recoveryFixture) compute(in route.Inputs, full bool, want []route.NodeID) route.PathSet {
+	f.t.Helper()
+	in.Topo, in.Links, in.Now = f.topo, f.links, f.now
+	f.table, _ = route.Compute(in, f.table, full)
 	ps, ok := f.table.Set(1, 3, nil)
+	if want == nil && !ok {
+		return ps
+	}
 	if !ok || !slices.Equal(ps.Paths[0].Hops, want) {
 		f.t.Fatalf("at %d: candidates %v, want first %v", f.now, hops(ps), want)
 	}
