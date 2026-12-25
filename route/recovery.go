@@ -23,7 +23,8 @@ type recovery struct {
 // Once the path in use is gone too, or while there is none, a usable lost
 // path competes by cost, and one that is only available (heavy loss) is a
 // last resort. While a path is in use, the rounds judge the lost one by its
-// probed round trips alone: the loss window still holds the outage.
+// probed round trips and the configured terms (fee, exhaustion, bias): the
+// measured loss still holds the outage.
 func (g *graph) recover(d Demand, old PathSet, p pendingSwitch, rebuild bool) (PathSet, pendingSwitch, bool) {
 	current, p, usable, recovering := g.startRecovery(d, old, p)
 	if !recovering {
@@ -54,7 +55,7 @@ func (g *graph) recover(d Demand, old PathSet, p pendingSwitch, rebuild bool) (P
 		var ready bool
 		p, ready = g.recoveryRound(d.Src, current, p)
 		if ready {
-			ps := g.recoveredSet(d, p.hops, fmt.Sprintf("recovered: RTT at least %d%% lower for %d new probe rounds", g.in.Topo.Switch.GainPct, g.in.Topo.Switch.Hold))
+			ps := g.recoveredSet(d, p.hops, fmt.Sprintf("recovered: at least %d%% cheaper by probed RTT, fee and bias for %d new probe rounds", g.in.Topo.Switch.GainPct, g.in.Topo.Switch.Hold))
 			return ps, pendingSwitch{}, true
 		}
 	}
@@ -133,11 +134,13 @@ func (g *graph) recoveryRound(src NodeID, current []NodeID, p pendingSwitch) (pe
 	return p, r.rounds >= g.in.Topo.Switch.Hold
 }
 
-// probedPath sums per-hop round trips made with the same measurement
-// method. A failed, stale or pre-outage observation invalidates the path.
+// probedPath prices hops by per-hop round trips made with the same
+// measurement method and by the configured terms of each link, which no
+// outage distorts. A failed, stale or pre-outage observation invalidates
+// the path.
 func (g *graph) probedPath(src NodeID, hops []NodeID, since int64, stamps []int64) (uint64, []int64) {
-	links := make([]pathcost.Link, 0, len(hops))
-	for _, n := range hops {
+	links := g.pathLinks(src, hops)
+	for i, n := range hops {
 		var latest LinkMeas
 		for _, m := range g.in.Links[MakeEdge(src, n)] {
 			if !g.in.fresh(m) || m.ProbeAt <= since || m.ProbeAt > g.in.Now || g.in.Now-m.ProbeAt > boundedPeriods(g.in.Topo.ProbeIntervalMS, recoveryProbeAgePeriods) {
@@ -150,7 +153,7 @@ func (g *graph) probedPath(src NodeID, hops []NodeID, since int64, stamps []int6
 		if !latest.Up || latest.ProbeRTTus == 0 {
 			return 0, stamps
 		}
-		links = append(links, pathcost.Link{RTTus: latest.ProbeRTTus})
+		links[i] = pathcost.Link{RTTus: latest.ProbeRTTus, Fee: links[i].Fee, BiasUs: links[i].BiasUs}
 		stamps = append(stamps, latest.ProbeAt)
 		src = n
 	}

@@ -94,7 +94,9 @@ For recovery from an outage, pass comparable per-link round trips with
 `LinkMeas.ProbeRTTus` and `LinkMeas.ProbeAt` and recompute when they
 change. For example, a successful probe can be reported with
 `route.LinkMeas{Up: true, At: nowMS, ProbeAt: probeMS, ProbeRTTus: 4000}`.
-Each round needs a new observation for every hop on both paths.
+Each round needs a new observation for every hop on both paths. It compares
+the probed round trips together with fees, exhausted quotas and bias, so a
+fallback whose quota is spent gives way even to a slower path.
 `PathSet.PreferFirst` carries the recovery decision to consumers that
 order candidates by flow class.
 

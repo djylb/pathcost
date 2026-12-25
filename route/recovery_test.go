@@ -245,3 +245,45 @@ func TestRecoveryWaitsForReport(t *testing.T) {
 	f.now++
 	f.run(false, []route.NodeID{3})
 }
+
+// The rounds weigh what is configured, not the round trip alone: a slower
+// lost path takes over from a fallback whose quota is spent, or that costs
+// more, and a faster one does not return while its own quota is spent.
+func TestRecoveryWeighsConfiguredTerms(t *testing.T) {
+	t.Parallel()
+
+	direct, relay := []route.NodeID{3}, []route.NodeID{2, 3}
+	for _, tc := range []struct {
+		name string
+		rtt  uint32
+		set  func(*route.Topo)
+		want []route.NodeID
+	}{
+		{"fallback exhausted", 400_000, func(tp *route.Topo) {
+			tp.Exhausted = map[route.Edge]struct{}{route.MakeEdge(2, 3): {}}
+		}, direct},
+		{"fallback biased", 400_000, func(tp *route.Topo) {
+			tp.Cover[route.MakeEdge(2, 3)] = route.Cover{BiasUs: 400_000}
+		}, direct},
+		{"lost path exhausted", 100_000, func(tp *route.Topo) {
+			tp.Exhausted = map[route.Edge]struct{}{route.MakeEdge(1, 3): {}}
+		}, relay},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newRecoveryFixture(t)
+			f.run(true, direct)
+			f.fail(f.now+1, 1)
+			f.run(false, relay)
+			tc.set(f.topo)
+			f.run(true, relay)
+			for range 2 {
+				f.round(tc.rtt)
+				f.run(false, relay)
+			}
+			f.round(tc.rtt)
+			f.run(false, tc.want)
+		})
+	}
+}

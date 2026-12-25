@@ -17,8 +17,9 @@
 // Topo.Switch.Hold measurement periods (at once when the old one is
 // unusable); published segments track effective link changes. A path lost to
 // an outage stays a recovery candidate. While a fallback is up,
-// returning to the failed path requires the configured gain in probed
-// RTT over the same number of consecutive fresh rounds. Links that went
+// returning to the failed path requires the configured gain over the same
+// number of consecutive fresh probe rounds. They compare probed RTT, fee,
+// exhaustion and bias, not loss, queueing or rate. Links that went
 // down together return one after another: with Inputs.Interim the path
 // that is complete first only stands in, and the next computation without
 // it compares all usable paths freely, a lost one included. The same holds
