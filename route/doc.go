@@ -19,7 +19,8 @@
 // an outage stays a recovery candidate. While a fallback is up,
 // returning to the failed path requires the configured gain over the same
 // number of consecutive fresh probe rounds. They compare probed RTT, fee,
-// exhaustion and bias, not loss, queueing or rate. Links that went
+// exhaustion and bias, not loss, queueing or rate. Until then a usable
+// lost path is the last alternative. Links that went
 // down together return one after another: with Inputs.Interim the path
 // that is complete first only stands in, and the next computation without
 // it compares all usable paths freely, a lost one included. The same holds

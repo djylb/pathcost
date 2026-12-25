@@ -89,6 +89,7 @@ func (g *graph) rebuildRecovery(d Demand, current []NodeID, old PathSet, p pendi
 	g.excluded = p.hops
 	ps, alt := g.pathSet(d, old, p.recovery.alternative)
 	g.excluded = nil
+	ps = g.withLost(d, ps, p.hops)
 	r := *p.recovery
 	if len(ps.Paths) == 0 || !slices.Equal(current, ps.Paths[0].Hops) {
 		r.samples = nil
@@ -97,6 +98,20 @@ func (g *graph) rebuildRecovery(d Demand, current []NodeID, old PathSet, p pendi
 	r.alternative = alt
 	p.recovery = &r
 	return ps, p
+}
+
+// withLost adds the usable lost path as the last alternative, so a fallback
+// that breaks leaves a way before the next computation. A set ordered by
+// class cost could put it first without its rounds, so it stays out there.
+func (g *graph) withLost(d Demand, ps PathSet, lost []NodeID) PathSet {
+	if !ps.PreferFirst || len(ps.Paths) >= g.in.Topo.Candidates || !g.pathUp(d.Src, lost, false) {
+		return ps
+	}
+	p := g.interactivePath(d.Src, lost)
+	p.priceOtherClasses()
+	ps.Paths = append(ps.Paths, p)
+	ps.Why = append(ps.Why, "recovering: previous path, last until its probe rounds")
+	return ps
 }
 
 func (g *graph) recoveredSet(d Demand, hops []NodeID, why string) PathSet {

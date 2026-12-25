@@ -287,3 +287,28 @@ func TestRecoveryWeighsConfiguredTerms(t *testing.T) {
 		})
 	}
 }
+
+// A usable lost path is the last alternative while its rounds run, so a
+// fallback that breaks leaves a way without another computation.
+func TestRecoveringPathIsLastAlternative(t *testing.T) {
+	t.Parallel()
+
+	direct, relay := []route.NodeID{3}, []route.NodeID{2, 3}
+	f := newRecoveryFixture(t)
+	f.run(true, direct)
+	f.fail(f.now+1, 1)
+	if ps := f.run(false, relay); len(ps.Paths) != 1 {
+		t.Fatalf("a path that is down is a candidate: %v", hops(ps))
+	}
+	f.now++
+	f.put(1, 3, true, f.now, 100_000, 0)
+	ps := f.run(false, relay)
+	if len(ps.Paths) != 2 || !slices.Equal(ps.Paths[1].Hops, direct) || !ps.PreferFirst ||
+		ps.Paths[1].CostUs == 0 || ps.Paths[1].BulkCostUs == 0 || ps.Paths[1].RtCostUs == 0 {
+		t.Fatalf("candidates %+v, want the lost path last", ps)
+	}
+	f.topo.Candidates = 1
+	if ps = f.run(true, relay); len(ps.Paths) != 1 {
+		t.Fatalf("over the candidate limit: %v", hops(ps))
+	}
+}
