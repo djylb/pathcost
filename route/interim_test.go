@@ -7,9 +7,9 @@ import (
 	"github.com/djylb/pathcost/route"
 )
 
-func (f *recoveryFixture) interim(want []route.NodeID) route.PathSet {
+func (f *recoveryFixture) interim(want []route.NodeID) {
 	f.t.Helper()
-	return f.compute(route.Inputs{Interim: true}, false, want)
+	f.compute(route.Inputs{Interim: true}, false, want)
 }
 
 // outage takes every link down for one computation, then brings back only

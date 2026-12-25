@@ -332,30 +332,49 @@ func (g *graph) constrain(d Demand) {
 }
 
 func (g *graph) computeDemand(d Demand, prev, out *PathTable, full bool, changed map[Edge]struct{}) {
-	old, _ := prev.SetOf(d)
 	p, waiting := prev.pendingFor(d)
-	recovering := p.recovery != nil
 	g.constrain(d)
 	provisional := prev.isProvisional(d)
-	rebuild := full || g.demandChanged(d, p, waiting, changed) || provisional && !g.in.Interim
-	if !rebuild && !recovering {
-		out.addPathSet(d.Src, old)
-		if waiting {
-			out.wait(d.key(), p, g.in.Topo.holdMS())
-		}
-		if provisional {
-			out.provisional[d.key()] = struct{}{}
-		}
+	settling := provisional && !g.in.Interim
+	rebuild := full || settling || g.demandChanged(d, p, waiting, changed)
+	if !rebuild && p.recovery == nil {
+		out.carry(d, prev, g.in.Topo.holdMS())
 		return
 	}
-	if provisional && g.winners(d)[pathcost.Interactive] != nil {
-		old = PathSet{} // the pick is made anew, whatever stood in
-	}
+	old := g.current(d, prev)
 	picked := provisional || !g.firstUp(d, old)
 	first := g.selectPaths(d, old, p, out, rebuild)
-	if picked && first != nil && (g.in.Interim || !g.pathUp(d.Src, first, false)) {
-		out.provisional[d.key()] = struct{}{} // a lossy last resort stands in as well
+	if picked && g.standsIn(d, first) {
+		out.provisional[d.key()] = struct{}{}
 	}
+}
+
+// carry takes over what prev holds for d, as nothing changed for it.
+func (t *PathTable) carry(d Demand, prev *PathTable, hold int64) {
+	old, _ := prev.SetOf(d)
+	t.addPathSet(d.Src, old)
+	if p, waiting := prev.pendingFor(d); waiting {
+		t.wait(d.key(), p, hold)
+	}
+	if prev.isProvisional(d) {
+		t.provisional[d.key()] = struct{}{}
+	}
+}
+
+// current is the set of d that a new selection starts from. While a pick
+// stands in and there is a usable path, the pick is made anew from none.
+func (g *graph) current(d Demand, prev *PathTable) PathSet {
+	if prev.isProvisional(d) && g.winners(d)[pathcost.Interactive] != nil {
+		return PathSet{}
+	}
+	old, _ := prev.SetOf(d)
+	return old
+}
+
+// standsIn reports a newly picked first path that a later computation
+// settles: an interim pick, or a lossy last resort.
+func (g *graph) standsIn(d Demand, first []NodeID) bool {
+	return first != nil && (g.in.Interim || !g.pathUp(d.Src, first, false))
 }
 
 func (t *PathTable) isProvisional(d Demand) bool {
