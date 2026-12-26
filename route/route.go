@@ -144,18 +144,25 @@ const (
 	ViaAll
 )
 
-// Demand describes the paths to compute between two endpoints.
+// Demand describes the paths to compute between two endpoints. A demand from
+// a node to itself yields no route.
 type Demand struct {
 	Src, Dst NodeID
 	// Via lists distinct nodes in any order. Both endpoints count as
-	// visited. An empty list imposes no constraint.
+	// visited. An empty list imposes no constraint. A list with an unknown
+	// or repeated node, or one that cannot be met within the hop limit,
+	// gives an empty set with InvalidVia. A relay it needs must be active,
+	// allowed and able to transit; with ViaAny one such relay is enough.
 	Via []NodeID
 	// Allow is the set of nodes the path may use, ascending: every hop,
 	// the source and destination included, is one of them; nil is no
 	// limit.
 	Allow []NodeID
-	// Pin fixes the exact sequence of relays. Endpoints in Pin trim
-	// the sequence. PinStrict disables ordinary alternatives.
+	// Pin fixes the exact sequence of relays. Endpoints in Pin trim the
+	// sequence. PinStrict disables ordinary alternatives. The first
+	// candidate follows it whenever possible, also before the first
+	// measurement; an edge whose reports expired needs a new one first. Pin
+	// and alternatives must satisfy Via and Allow.
 	Pin       []NodeID
 	PinStrict bool
 	ViaMode   ViaMode // defaults to ViaAny
