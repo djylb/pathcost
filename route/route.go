@@ -47,6 +47,7 @@ func (e Edge) Side(n NodeID) int {
 	}
 }
 
+// String formats the endpoint IDs as A-B.
 func (e Edge) String() string {
 	return strconv.FormatInt(int64(e.A), 10) + "-" + strconv.FormatInt(int64(e.B), 10)
 }
