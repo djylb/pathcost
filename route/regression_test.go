@@ -322,6 +322,16 @@ func TestTimeDomainAndTopologyEquality(t *testing.T) {
 	if route.HoldMSForTest(tp) != 1<<40 {
 		t.Fatal("hold shortened")
 	}
+	quick := *tp
+	quick.ProbeIntervalMS, quick.HoldIntervalMS, quick.Switch.Hold = 60_000, 5_000, 3
+	if route.HoldMSForTest(&quick) != 15_000 || quick.KeepaliveMS() != 300_000 {
+		t.Fatal("hold period changed more than the hold")
+	}
+	same := quick
+	same.HoldIntervalMS = 0
+	if quick.Equal(&same) {
+		t.Fatal("hold period ignored")
+	}
 	other := *tp
 	other.Cover = map[route.Edge]route.Cover{{1, 2}: {}}
 	tp.Cover = map[route.Edge]route.Cover{{1, 3}: {}}

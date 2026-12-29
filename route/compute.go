@@ -832,9 +832,9 @@ func (t *Topo) holdMS() int64 {
 	if t.Switch.Hold > math.MaxInt64 {
 		return math.MaxInt64
 	}
-	hold := int64(t.Switch.Hold)
-	if hold > math.MaxInt64/t.ProbeIntervalMS {
-		return math.MaxInt64
+	period := t.HoldIntervalMS
+	if period <= 0 {
+		period = t.ProbeIntervalMS
 	}
-	return hold * t.ProbeIntervalMS
+	return boundedPeriods(period, int64(t.Switch.Hold))
 }

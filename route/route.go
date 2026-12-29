@@ -234,8 +234,12 @@ type Topo struct {
 	// ProbeIntervalMS is the measurement period.
 	MaxHops, Candidates, RelayProbe int
 	ProbeIntervalMS                 int64
+	// HoldIntervalMS is the period Switch.Hold counts in, for paths whose
+	// links report more often than ProbeIntervalMS. Zero or
+	// less takes ProbeIntervalMS.
+	HoldIntervalMS int64
 	// Switch is the hysteresis of a first path's change (Hold in
-	// measurement periods). The table publishes effective links exactly,
+	// periods of HoldIntervalMS). The table publishes effective links exactly,
 	// including changes below Switch.PushPct.
 	Switch pathcost.Hysteresis
 	// Exhausted are the edges whose pair quota is used up: each costs
@@ -306,7 +310,7 @@ func (t *Topo) Equal(o *Topo) bool {
 
 func (t *Topo) sameSettings(o *Topo) bool {
 	return t.MaxHops == o.MaxHops && t.Candidates == o.Candidates && t.RelayProbe == o.RelayProbe &&
-		t.ProbeIntervalMS == o.ProbeIntervalMS && t.Switch == o.Switch
+		t.ProbeIntervalMS == o.ProbeIntervalMS && t.HoldIntervalMS == o.HoldIntervalMS && t.Switch == o.Switch
 }
 
 func sameNode(n, m Node) bool {
