@@ -70,6 +70,9 @@ type LinkMeas struct {
 	// RateOutBps / RateInBps are the reporter's available rate towards
 	// the peer / from it (bytes/s, 0 unknown).
 	RateOutBps, RateInBps uint64
+	// RateOutFloor / RateInFloor: that rate is only a lower bound
+	// (pathcost.Link.RateFloor).
+	RateOutFloor, RateInFloor bool
 	// Uplink is the uplink of the peer the reporter dialled: the peer
 	// end's uplink; "" when the reporter accepted (or dialled the peer's
 	// default). The dialling end's own uplink is its default ("").
@@ -579,18 +582,35 @@ func (in Inputs) measurements(sides [2]LinkMeas, fromSide int) (pathcost.Link, *
 		l.QueueUs = max(l.QueueUs, m.QueueUs)
 		l.NoDatagram = l.NoDatagram || m.NoDatagram
 		// The reporter dialled, so its named uplink is on the other end.
-		r := m.RateInBps
+		r, floor := m.RateInBps, m.RateInFloor
 		if i == fromSide {
-			r = m.RateOutBps
+			r, floor = m.RateOutBps, m.RateOutFloor
 			toUp = m.Uplink
 		} else {
 			fromUp = m.Uplink
 		}
-		if r > 0 && (l.RateBps == 0 || r < l.RateBps) {
-			l.RateBps = r
+		if r > 0 {
+			l.RateBps, l.RateFloor = joinRates(l.RateBps, l.RateFloor, r, floor)
 		}
 	}
 	return l, side, fromUp, toUp
+}
+
+// joinRates is one rate of what both ends know of a direction, b known: the
+// smaller of two limits, the larger of two lower bounds, and a limit unless
+// more than it was carried.
+func joinRates(a uint64, aFloor bool, b uint64, bFloor bool) (uint64, bool) {
+	switch {
+	case a == 0:
+		return b, bFloor
+	case aFloor && bFloor:
+		return max(a, b), true
+	case !aFloor && !bFloor:
+		return min(a, b), false
+	case aFloor:
+		a, b = b, a // the limit first
+	}
+	return max(a, b), b > a
 }
 
 // graph is the usable edges of one computation by endpoint, and the

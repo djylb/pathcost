@@ -616,7 +616,7 @@ func (g *graph) pathSet(d Demand, old PathSet, p pendingSwitch) (PathSet, pendin
 		return ps, pendingSwitch{}
 	}
 	pinned := g.retained(d.Src, current, winners)
-	oc := pinned.CostUs
+	oc := pathcost.Least(pinned.Links, pathcost.Interactive)
 	var pending pendingSwitch
 	if g.in.Topo.Switch.Better(best.CostUs, oc) {
 		if !slices.Equal(p.hops, best.Hops) {

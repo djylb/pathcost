@@ -65,6 +65,31 @@ func TestTerms(t *testing.T) {
 	}
 }
 
+// A rate that is only a lower bound counts as the rate, and Least leaves it out.
+func TestRateFloor(t *testing.T) {
+	t.Parallel()
+
+	limit := pathcost.Link{RTTus: 10_000, RateBps: 1 << 20}
+	floor := limit
+	floor.RateFloor = true
+	free := pathcost.Link{RTTus: 10_000}
+	ls := []pathcost.Link{floor, free}
+	for _, c := range []pathcost.Class{pathcost.Interactive, pathcost.Bulk, pathcost.Realtime} {
+		if pathcost.Edge(floor, c) != pathcost.Edge(limit, c) {
+			t.Errorf("class %d: a lower bound costs %d, a limit %d", c, pathcost.Edge(floor, c), pathcost.Edge(limit, c))
+		}
+		if got, want := pathcost.Least(ls, c), pathcost.Path([]pathcost.Link{free, free}, c); got != want {
+			t.Errorf("class %d: least %d, want %d", c, got, want)
+		}
+		if got, want := pathcost.Least([]pathcost.Link{limit}, c), pathcost.Edge(limit, c); got != want {
+			t.Errorf("class %d: least with a limit %d, want %d", c, got, want)
+		}
+	}
+	if ls[0] != floor {
+		t.Error("Least changed its argument")
+	}
+}
+
 func TestBiasAndScarcityTerms(t *testing.T) {
 	t.Parallel()
 

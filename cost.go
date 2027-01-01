@@ -3,6 +3,7 @@ package pathcost
 import (
 	"math"
 	"math/bits"
+	"slices"
 )
 
 // Class is a flow class: which property of a path matters. It is
@@ -174,6 +175,10 @@ type Link struct {
 	// throughput of actual traffic, else a budgeted probe; 0: unknown
 	// (no limit from it).
 	RateBps uint64
+	// RateFloor: RateBps is only what the edge carried at least, as by a
+	// probe that ended before it reached a limit. The cost takes it as the
+	// rate, so an edge gets no better place than what it has shown.
+	RateFloor bool
 	// QueueUs is the measured queueing delay of the edge (µs): the
 	// congestion term.
 	QueueUs uint32
@@ -274,6 +279,21 @@ func (s *microseconds) addBias(bias int64) {
 		return
 	}
 	s.add(0, low)
+}
+
+// Least is the least that Path can become once the rates that are only lower
+// bounds (Link.RateFloor) are measured. Compare a path in use by it: such a
+// rate is no reason to leave the path.
+func Least(ls []Link, c Class) uint64 {
+	if slices.ContainsFunc(ls, func(l Link) bool { return l.RateFloor }) {
+		ls = slices.Clone(ls)
+		for i := range ls {
+			if ls[i].RateFloor {
+				ls[i].RateBps = 0
+			}
+		}
+	}
+	return Path(ls, c)
 }
 
 // Path is the cost of a path of links for class c (µs, at least 1); see

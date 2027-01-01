@@ -279,3 +279,59 @@ func TestFeeBothEnds(t *testing.T) {
 		t.Fatalf("2→1 from 2's uplink b: %+v", l)
 	}
 }
+
+// A probe that ended before it reached a limit tells that the edge carries at
+// least its rate: no reason to leave the edge, and none to prefer it to one
+// that has shown more. A limit measured there later counts.
+func TestRateFloorKeepsPath(t *testing.T) {
+	t.Parallel()
+
+	const slow, fast = 300_000, 100e6
+	first := func(pt *route.PathTable) []route.NodeID { return set(t, pt, 1, 3).Paths[0].Hops }
+	direct, relay := []route.NodeID{3}, []route.NodeID{2, 3}
+	for _, floor := range []bool{true, false} {
+		tp := topo(3, route.Demand{Src: 1, Dst: 3})
+		lt := route.LinkTable{}
+		meas(lt, 1, 3, route.LinkMeas{RTTus: 12_000})
+		meas(lt, 1, 2, route.LinkMeas{RTTus: 8_000, RateOutBps: fast})
+		meas(lt, 2, 3, route.LinkMeas{RTTus: 8_000, RateOutBps: fast})
+		pt, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true)
+		if !slices.Equal(first(pt), direct) {
+			t.Fatalf("at first %v", first(pt))
+		}
+		meas(lt, 1, 3, route.LinkMeas{RTTus: 12_000, RateOutBps: slow, RateOutFloor: floor})
+		if fresh, _ := route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, nil, true); !slices.Equal(first(fresh), relay) {
+			t.Fatalf("floor %t: %v won by what it has not shown", floor, first(fresh))
+		}
+		pt, _ = route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now}, pt, true)
+		pt, _ = route.Compute(route.Inputs{Topo: tp, Links: lt, Now: now + route.HoldMSForTest(tp)}, pt, true)
+		if want := map[bool][]route.NodeID{true: direct, false: relay}[floor]; !slices.Equal(first(pt), want) {
+			t.Fatalf("floor %t: changed to %v, want %v", floor, first(pt), want)
+		}
+	}
+}
+
+// What both ends know of a direction is one rate.
+func TestRateFloorJoined(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		out, in, want              uint64
+		outFloor, inFloor, isFloor bool
+	}{
+		{out: 5, in: 3, want: 3},
+		{out: 5, in: 3, outFloor: true, inFloor: true, want: 5, isFloor: true},
+		{out: 5, in: 3, inFloor: true, want: 5},
+		{out: 5, in: 3, outFloor: true, want: 5, isFloor: true},
+		{in: 3, inFloor: true, want: 3, isFloor: true},
+		{out: 5, want: 5},
+	} {
+		lt := route.LinkTable{}
+		meas(lt, 1, 2, route.LinkMeas{RTTus: 1000, RateOutBps: tc.out, RateOutFloor: tc.outFloor})
+		meas(lt, 2, 1, route.LinkMeas{RTTus: 1000, RateInBps: tc.in, RateInFloor: tc.inFloor})
+		l, _, _ := route.Inputs{Topo: topo(2), Links: lt, Now: now}.Link(1, 2)
+		if l.RateBps != tc.want || l.RateFloor != tc.isFloor {
+			t.Errorf("%+v: %d, floor %t", tc, l.RateBps, l.RateFloor)
+		}
+	}
+}

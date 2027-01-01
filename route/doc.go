@@ -15,7 +15,9 @@
 // Recheck time while a switch waits out its hysteresis. A first path
 // changes only once a candidate is cheaper by Topo.Switch.GainPct for
 // Topo.Switch.Hold measurement periods (at once when the old one is
-// unusable); published segments track effective link changes. A path lost to
+// unusable), not counting against the first path a rate that is only a lower
+// bound (LinkMeas.RateInFloor); published segments track effective link
+// changes. A path lost to
 // an outage stays a recovery candidate. While a fallback is up,
 // returning to the failed path requires the configured gain over the same
 // number of consecutive fresh probe rounds. They compare probed RTT, fee,
