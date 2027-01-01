@@ -37,8 +37,12 @@ type Sample struct {
 	RTTVar     time.Duration // variation of RTT
 	MinRTT     time.Duration
 	QueueDelay time.Duration // the transport's queueing delay estimate
-	LossPPM    uint32
-	RateOut    uint64 // delivery rate of actual traffic (bytes/s); 0 unknown
+	At         time.Time     // when RTT was last measured; zero: not told
+	// Queued: a transfer over the link filled a queue while RTT was measured.
+	// Without the queue it is at most this.
+	Queued  bool
+	LossPPM uint32
+	RateOut uint64 // delivery rate of actual traffic (bytes/s); 0 unknown
 }
 
 // BaseRTT is the RTT without the queueing part: the smoothed RTT less the
@@ -119,13 +123,19 @@ func (e *Estimator) shift() {
 
 // Session takes a live session's statistics: the link is up, the probe
 // history is cleared. A suspended session (stale is set: it lost its
-// transport and resumes) keeps the last RTT, queueing delay and loss.
+// transport and resumes) keeps the last RTT, queueing delay and loss. What a
+// queued RTT has over the last one counts as queueing.
 func (e *Estimator) Session(s Sample, stale bool) {
 	e.live, e.known, e.up, e.miss, e.loss, e.nloss = true, true, true, 0, 0, 0
 	if stale {
 		return
 	}
-	if r := s.BaseRTT(); r > 0 {
+	if s.Queued && e.srtt > 0 && micros(s.RTT) >= e.srtt {
+		e.queue = micros(s.RTT) - e.srtt
+	} else if r := s.BaseRTT(); r > 0 {
+		if s.Queued {
+			r = s.RTT
+		}
 		e.rttvar = uint32(min(max(s.RTTVar/time.Microsecond, 0), 1<<32-1))
 		e.srtt = micros(r) // smoothed by the transport, queueing taken out
 		e.queue = uint32(min(max(s.RTT-r, 0)/time.Microsecond, 1<<32-1))

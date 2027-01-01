@@ -85,6 +85,15 @@ func TestSession(t *testing.T) {
 	if e.RTTus() != 10_000 {
 		t.Fatal("suspended session moved the estimate")
 	}
+	// The queue of a transfer does not make the link longer.
+	e.Session(probe.Sample{RTT: 500 * time.Millisecond, Queued: true, LossPPM: 9}, false)
+	if e.RTTus() != 10_000 || e.QueueUs() != 490_000 || e.LossPPM() != 9 {
+		t.Fatalf("queued sample: %+v", e)
+	}
+	e.Session(probe.Sample{RTT: 8 * time.Millisecond, Queued: true}, false)
+	if e.RTTus() != 8000 || e.QueueUs() != 0 {
+		t.Fatalf("a lower queued sample: %+v", e)
+	}
 	e.Down()
 	if e.Up() || e.Live() || e.LossPPM() != 0 {
 		t.Fatalf("%+v", e)
