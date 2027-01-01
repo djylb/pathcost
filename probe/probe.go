@@ -25,11 +25,16 @@ const (
 	LossWindow = 16
 	// alphaShift is the smoothing of probe round trips: EWMA α = 1/8.
 	alphaShift = 3
+	// betaShift is the smoothing of their variation: EWMA β = 1/4.
+	betaShift = 2
+	// replyGrain is the least variation a reply is given (RFC 9002).
+	replyGrain = time.Millisecond
 )
 
 // Sample is what a live session's transport says of its link.
 type Sample struct {
 	RTT        time.Duration // smoothed by the transport; 0 before a sample
+	RTTVar     time.Duration // variation of RTT
 	MinRTT     time.Duration
 	QueueDelay time.Duration // the transport's queueing delay estimate
 	LossPPM    uint32
@@ -52,11 +57,12 @@ func (s Sample) BaseRTT() time.Duration {
 // Estimator is one link's estimate. The zero value knows nothing. While
 // a live session carries the link (Session) its transport statistics are
 // the estimate; otherwise probe outcomes (Probe, Lost) are, the RTT
-// smoothed with α = 1/8 and the loss the share lost of the last
+// smoothed with α = 1/8, its variation with β = 1/4, and the loss the share lost of the last
 // LossWindow probes. Not safe for concurrent use.
 type Estimator struct {
 	miss     int
 	srtt     uint32 // µs
+	rttvar   uint32 // µs
 	queue    uint32 // µs, of the live session
 	sessLoss uint32 // ppm, of the live session
 	nloss    uint32
@@ -75,14 +81,20 @@ func (e *Estimator) Probe(rtt time.Duration) {
 	s := micros(rtt)
 	switch {
 	case !e.known || e.srtt == 0:
-		e.srtt = s
+		e.srtt, e.rttvar = s, s/2
 	case s >= e.srtt:
+		e.vary(s - e.srtt)
 		e.srtt += (s - e.srtt) >> alphaShift
 	default:
+		e.vary(e.srtt - s)
 		// Round the negative adjustment down, as with an arithmetic shift.
 		e.srtt -= ((e.srtt - s - 1) >> alphaShift) + 1
 	}
 	e.known, e.up, e.miss = true, true, 0
+}
+
+func (e *Estimator) vary(d uint32) {
+	e.rttvar = e.rttvar - e.rttvar>>betaShift + d>>betaShift
 }
 
 // Lost takes a probe that failed: MissDown in a row is down, and a link
@@ -114,6 +126,7 @@ func (e *Estimator) Session(s Sample, stale bool) {
 		return
 	}
 	if r := s.BaseRTT(); r > 0 {
+		e.rttvar = uint32(min(max(s.RTTVar/time.Microsecond, 0), 1<<32-1))
 		e.srtt = micros(r) // smoothed by the transport, queueing taken out
 		e.queue = uint32(min(max(s.RTT-r, 0)/time.Microsecond, 1<<32-1))
 	}
@@ -154,13 +167,23 @@ func (e *Estimator) LossPPM() uint32 {
 	return uint32(bits.OnesCount16(e.loss&mask)&math.MaxUint16) * 1_000_000 / e.nloss
 }
 
-// ProbeTimeout is the timeout of the next probe: at most limit, and 4 ×
-// the smoothed RTT once known.
-func (e *Estimator) ProbeTimeout(limit time.Duration) time.Duration {
-	if e.srtt > 0 {
-		return min(limit, 4*time.Duration(e.srtt)*time.Microsecond)
+// RTTVarUs is the variation of the RTT (µs).
+func (e *Estimator) RTTVarUs() uint32 { return e.rttvar }
+
+// Reply is how long an answer over the link may take: the RTT with the
+// queueing, and four times its variation. 0: unknown.
+func (s Sample) Reply() time.Duration {
+	if s.RTT <= 0 {
+		return 0
 	}
-	return limit
+	return s.RTT + max(4*s.RTTVar, replyGrain)
+}
+
+// ProbeTimeout is the timeout of the next probe: twice the time its answer
+// may take (Sample.Reply), at least floor.
+func (e *Estimator) ProbeTimeout(floor time.Duration) time.Duration {
+	s := Sample{RTT: (time.Duration(e.srtt) + time.Duration(e.queue)) * time.Microsecond, RTTVar: time.Duration(e.rttvar) * time.Microsecond}
+	return max(floor, 2*s.Reply())
 }
 
 // Link is the estimate as a cost model link (rates are the caller's).

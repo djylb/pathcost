@@ -41,11 +41,34 @@ func TestProbeSmoothingAndLoss(t *testing.T) {
 func TestProbeTimeout(t *testing.T) {
 	t.Parallel()
 
+	const ms = time.Millisecond
 	var e probe.Estimator
-	e.Probe(8 * time.Millisecond)
-	e.Probe(16 * time.Millisecond)
-	if e.ProbeTimeout(time.Second) != 36*time.Millisecond {
-		t.Fatal(e.ProbeTimeout(time.Second))
+	if got := e.ProbeTimeout(time.Second); got != time.Second {
+		t.Fatalf("unknown link: %v", got)
+	}
+	e.Probe(8 * ms)
+	e.Probe(16 * ms) // 9 ms, varying by 5 ms
+	if got := e.RTTVarUs(); got != 5000 {
+		t.Fatalf("variation %d", got)
+	}
+	if got := e.ProbeTimeout(time.Second); got != time.Second {
+		t.Fatalf("a fast link is cut short: %v", got)
+	}
+	if got := e.ProbeTimeout(10 * ms); got != 58*ms {
+		t.Fatalf("timeout %v", got)
+	}
+	// A steady slow link keeps room above its round trip.
+	e = probe.Estimator{}
+	for range 64 {
+		e.Probe(1800 * ms)
+	}
+	if got := e.ProbeTimeout(2 * time.Second); got < 3600*ms {
+		t.Fatalf("slow link: %v", got)
+	}
+	// Queueing and variation of a live session delay the answer too.
+	e.Session(probe.Sample{RTT: 900 * ms, MinRTT: 100 * ms, QueueDelay: 800 * ms, RTTVar: 50 * ms}, false)
+	if got := e.ProbeTimeout(0); got != 2200*ms {
+		t.Fatalf("queued session: %v", got)
 	}
 }
 
