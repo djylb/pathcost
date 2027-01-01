@@ -75,9 +75,7 @@ func TestProbeTimeout(t *testing.T) {
 func TestSession(t *testing.T) {
 	t.Parallel()
 
-	var e probe.Estimator
-	e.Lost()
-	e.Session(probe.Sample{RTT: 30 * time.Millisecond, MinRTT: 10 * time.Millisecond, QueueDelay: 25 * time.Millisecond, LossPPM: 7}, false)
+	e := sessionEstimate()
 	if !e.Up() || !e.Live() || e.RTTus() != 10_000 || e.QueueUs() != 20_000 || e.LossPPM() != 7 {
 		t.Fatalf("%+v", e)
 	}
@@ -85,7 +83,17 @@ func TestSession(t *testing.T) {
 	if e.RTTus() != 10_000 {
 		t.Fatal("suspended session moved the estimate")
 	}
-	// The queue of a transfer does not make the link longer.
+	e.Down()
+	if e.Up() || e.Live() || e.LossPPM() != 0 {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// The queue of a transfer does not make the link longer.
+func TestSessionQueued(t *testing.T) {
+	t.Parallel()
+
+	e := sessionEstimate()
 	e.Session(probe.Sample{RTT: 500 * time.Millisecond, Queued: true, LossPPM: 9}, false)
 	if e.RTTus() != 10_000 || e.QueueUs() != 490_000 || e.LossPPM() != 9 {
 		t.Fatalf("queued sample: %+v", e)
@@ -94,10 +102,15 @@ func TestSession(t *testing.T) {
 	if e.RTTus() != 8000 || e.QueueUs() != 0 {
 		t.Fatalf("a lower queued sample: %+v", e)
 	}
-	e.Down()
-	if e.Up() || e.Live() || e.LossPPM() != 0 {
-		t.Fatalf("%+v", e)
-	}
+}
+
+// sessionEstimate is that of a session of 10 ms with a queue of 20 ms, after a
+// lost probe.
+func sessionEstimate() probe.Estimator {
+	var e probe.Estimator
+	e.Lost()
+	e.Session(probe.Sample{RTT: 30 * time.Millisecond, MinRTT: 10 * time.Millisecond, QueueDelay: 25 * time.Millisecond, LossPPM: 7}, false)
+	return e
 }
 
 func TestReportable(t *testing.T) {

@@ -175,17 +175,17 @@ type Link struct {
 	// throughput of actual traffic, else a budgeted probe; 0: unknown
 	// (no limit from it).
 	RateBps uint64
-	// RateFloor: RateBps is only what the edge carried at least, as by a
-	// probe that ended before it reached a limit. The cost takes it as the
-	// rate, so an edge gets no better place than what it has shown.
-	RateFloor bool
 	// QueueUs is the measured queueing delay of the edge (µs): the
 	// congestion term.
 	QueueUs uint32
 	// NoDatagram: the carrier has no unreliable datagrams (TCP-like):
 	// realtime flows weigh its loss by RealtimeLossFactor.
 	NoDatagram bool
-	Fee        Fee
+	// RateFloor: RateBps is only what the edge carried at least, as by a
+	// probe that ended before it reached a limit. The cost takes it as the
+	// rate, so an edge gets no better place than what it has shown.
+	RateFloor bool
+	Fee       Fee
 	// BiasUs is the administrator's preference added to the cost.
 	BiasUs int64
 }

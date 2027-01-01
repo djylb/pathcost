@@ -27,6 +27,14 @@ const (
 	alphaShift = 3
 	// betaShift is the smoothing of their variation: EWMA β = 1/4.
 	betaShift = 2
+	// firstVarDiv: the first round trip gives a variation of its half
+	// (RFC 9002, section 5.3).
+	firstVarDiv = 2
+	// replyVars is how many variations a reply may come late (RFC 6298, K).
+	replyVars = 4
+	// timeoutReplies is the room of a probe: twice the time a reply may
+	// take, as a probe lost by a timeout that is too short counts as loss.
+	timeoutReplies = 2
 	// replyGrain is the least variation a reply is given (RFC 9002).
 	replyGrain = time.Millisecond
 )
@@ -85,7 +93,7 @@ func (e *Estimator) Probe(rtt time.Duration) {
 	s := micros(rtt)
 	switch {
 	case !e.known || e.srtt == 0:
-		e.srtt, e.rttvar = s, s/2
+		e.srtt, e.rttvar = s, s/firstVarDiv
 	case s >= e.srtt:
 		e.vary(s - e.srtt)
 		e.srtt += (s - e.srtt) >> alphaShift
@@ -186,14 +194,14 @@ func (s Sample) Reply() time.Duration {
 	if s.RTT <= 0 {
 		return 0
 	}
-	return s.RTT + max(4*s.RTTVar, replyGrain)
+	return s.RTT + max(replyVars*s.RTTVar, replyGrain)
 }
 
 // ProbeTimeout is the timeout of the next probe: twice the time its answer
 // may take (Sample.Reply), at least floor.
 func (e *Estimator) ProbeTimeout(floor time.Duration) time.Duration {
 	s := Sample{RTT: (time.Duration(e.srtt) + time.Duration(e.queue)) * time.Microsecond, RTTVar: time.Duration(e.rttvar) * time.Microsecond}
-	return max(floor, 2*s.Reply())
+	return max(floor, timeoutReplies*s.Reply())
 }
 
 // Link is the estimate as a cost model link (rates are the caller's).

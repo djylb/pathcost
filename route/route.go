@@ -70,9 +70,6 @@ type LinkMeas struct {
 	// RateOutBps / RateInBps are the reporter's available rate towards
 	// the peer / from it (bytes/s, 0 unknown).
 	RateOutBps, RateInBps uint64
-	// RateOutFloor / RateInFloor: that rate is only a lower bound
-	// (pathcost.Link.RateFloor).
-	RateOutFloor, RateInFloor bool
 	// Uplink is the uplink of the peer the reporter dialled: the peer
 	// end's uplink; "" when the reporter accepted (or dialled the peer's
 	// default). The dialling end's own uplink is its default ("").
@@ -83,6 +80,9 @@ type LinkMeas struct {
 	// NoDatagram: that transport has no unreliable datagrams (realtime
 	// flows weigh its loss more, pathcost.RealtimeLossFactor).
 	NoDatagram bool
+	// RateOutFloor / RateInFloor: RateOutBps / RateInBps is only a lower
+	// bound (pathcost.Link.RateFloor).
+	RateOutFloor, RateInFloor bool
 }
 
 // LinkTable holds both ends' reports per edge: [0] from A, [1] from B.
